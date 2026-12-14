@@ -133,7 +133,7 @@
       else missing.add(e.currency);
     });
     $("grand").textContent = HOME + " " + sum.toLocaleString("en", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-      + (missing.size ? " (incomplete: waiting for " + [...missing].join(", ") + ")" : "");
+      + (!missing.size ? "" : fetching ? " (updating total...)" : " (incomplete: no rate for " + [...missing].join(", ") + ")");
   }
 
   // Fetch the rate for each expense's date and save it with the expense
@@ -141,6 +141,7 @@
   async function getRates() {
     if (fetching) { again = true; return; }
     fetching = true;
+    showTotals();
     for (const e of [...expenses]) {
       const key = keyFor(e);
       if (e.currency === HOME || e.rateKey === key) continue;
@@ -157,6 +158,7 @@
       } catch (problem) { /* offline: try again later */ }
     }
     fetching = false;
+    showTotals();
     if (again) { again = false; getRates(); }
   }
   window.addEventListener("online", getRates);
