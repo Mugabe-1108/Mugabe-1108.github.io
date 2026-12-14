@@ -31,6 +31,8 @@
   .actions { display:flex; gap:.5rem; width:100%; justify-content:flex-end; }
   #left { font-weight:600; margin:.25rem 0 1rem; }
   #grand { font-size:1.6rem; font-weight:700; margin:0; }
+  details { margin:.5rem 0 1rem; }
+  summary { display:flex; align-items:center; min-height:2.9rem; cursor:pointer; font-weight:600; }
   li .edit { width:auto; margin:0; background:transparent; color:var(--accent); border:1px solid var(--line); font-size:.85rem; }
   li { flex-wrap:wrap; display:flex; justify-content:space-between; gap:1rem; padding:.75rem 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
   li small { display:block; color:var(--muted); }
@@ -61,7 +63,10 @@
   <p id="grand"></p>
   <p id="left"></p>
   <label>Monthly budget (QAR) <input id="budget" type="number" inputmode="decimal" step="any" min="0" placeholder="Set a budget"></label>
-  <ul id="totals"></ul>
+  <details>
+    <summary id="currencySummary">By currency</summary>
+    <ul id="totals"></ul>
+  </details>
   <h2>By category</h2>
   <ul id="categories"></ul>
   <p><small>Exchange rates: Frankfurter (frankfurter.dev). Your bank's rate may differ.</small></p>
@@ -124,6 +129,7 @@
       none.textContent = "No expenses this month.";
       rows.push(none);
     }
+    $("currencySummary").textContent = "By currency (" + Object.keys(sums).length + ")";
     $("totals").replaceChildren(...rows);
   }
 
