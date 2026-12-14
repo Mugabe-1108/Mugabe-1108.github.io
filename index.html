@@ -4,7 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Expense tracker</title>
-<meta name="claude:search" content="A first-step expense tracker for phones. Enter an amount, currency, category, note and date, then see the expense in a list. The list is saved in the browser on that device.">
 <style>
   /* Colors: light first, then dark */
   :root { --bg:#eef3f1; --card:#ffffff; --text:#14302b; --muted:#546a65; --line:#c5d3cf; --accent:#0b6b58; --on-accent:#ffffff; --error:#a32626; color-scheme:light; }
@@ -14,6 +13,7 @@
   :root { box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px); }
   html { scroll-padding-top:env(safe-area-inset-top,0px); }
   *, *::before, *::after { box-sizing:inherit; }
+  [hidden] { display:none !important; }
   body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui, sans-serif; }
   main { max-width:26rem; min-height:100vh; margin:0 auto; padding:1rem; }
   h1 { font-size:1.4rem; margin:0 0 1rem; }
@@ -23,10 +23,14 @@
   .row { display:grid; grid-template-columns:2fr 1fr; gap:.75rem; }
   #amount { font-size:1.6rem; font-weight:600; }
   button { background:var(--accent); color:var(--on-accent); border:0; font-weight:600; }
+  button:disabled { opacity:.6; }
+  button.secondary { margin-top:.5rem; background:transparent; color:var(--text); border:1px solid var(--line); }
   :focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
-  #error { color:var(--error); min-height:1.5rem; margin:.25rem 0; }
+  #error, #authMessage, #resetMessage, #listError, #budgetError { color:var(--error); min-height:1.5rem; margin:.25rem 0; }
+  #status, #notice { margin:.5rem 0; }
+  #importBox { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:.75rem 1rem; margin:0 0 1rem; }
+  #importBox p { margin:0 0 .5rem; }
   ul { list-style:none; padding:0; margin:0; }
-  button[hidden] { display:none; }
   #cancel { margin-top:.5rem; background:transparent; color:var(--text); border:1px solid var(--line); }
   .actions { display:flex; gap:.5rem; width:100%; justify-content:flex-end; }
   #left { font-weight:600; margin:.25rem 0 1rem; }
@@ -41,7 +45,43 @@
 </style>
 </head>
 <body>
-<main>
+
+<!-- Screen 1: shown for a moment while the app starts -->
+<main id="loadingView">
+  <p>Loading...</p>
+</main>
+
+<!-- Screen 2: log in, create an account, or choose a new password -->
+<main id="authView" hidden>
+  <h1>Expense tracker</h1>
+  <form id="authForm" novalidate>
+    <label>Email <input id="email" type="email" inputmode="email" autocomplete="email" autocapitalize="none"></label>
+    <label>Password <input id="password" type="password" autocomplete="current-password"></label>
+    <p id="authMessage" role="alert"></p>
+    <button id="logIn" type="submit">Log in</button>
+    <button id="signUp" type="button" class="secondary">Create account</button>
+    <button id="forgot" type="button" class="secondary">Forgot password</button>
+  </form>
+  <form id="resetForm" novalidate hidden>
+    <h2>Choose a new password</h2>
+    <label>New password (at least 8 characters) <input id="newPassword" type="password" autocomplete="new-password"></label>
+    <p id="resetMessage" role="alert"></p>
+    <button id="savePassword" type="submit">Save password</button>
+  </form>
+</main>
+
+<!-- Screen 3: the expense tracker -->
+<main id="app" hidden>
+  <p id="status" role="status"></p>
+  <button id="retry" type="button" class="secondary" hidden>Try again</button>
+
+  <div id="importBox" hidden>
+    <p id="importText"></p>
+    <button id="importButton" type="button">Import them</button>
+    <button id="importSkip" type="button" class="secondary">Don't ask again</button>
+  </div>
+  <p id="notice" role="status"></p>
+
   <h1 id="title">Add an expense</h1>
 
   <!-- 1. The form where you type -->
@@ -58,11 +98,12 @@
     <button id="cancel" type="button" hidden>Cancel</button>
   </form>
 
-  <!-- 2. The list of what you added -->
+  <!-- 2. This month's totals -->
   <h2>This month</h2>
   <p id="grand"></p>
   <p id="left"></p>
-  <label>Monthly budget (QAR) <input id="budget" type="number" inputmode="decimal" step="any" min="0" placeholder="Set a budget"></label>
+  <label><span id="budgetLabel">Monthly budget</span> <input id="budget" type="number" inputmode="decimal" step="any" min="0" placeholder="Set a budget"></label>
+  <p id="budgetError" role="alert"></p>
   <details>
     <summary id="currencySummary">By currency</summary>
     <ul id="totals"></ul>
@@ -71,27 +112,51 @@
   <ul id="categories"></ul>
   <p><small>Exchange rates: Frankfurter (frankfurter.dev). Your bank's rate may differ.</small></p>
 
+  <!-- 3. The list of what you added -->
   <h2>Your expenses</h2>
+  <p id="listError" role="alert"></p>
   <p id="empty">Nothing yet. Add your first expense above.</p>
   <ul id="list"></ul>
+
+  <h2>Account</h2>
+  <p><small id="who"></small></p>
+  <button id="logout" type="button" class="secondary">Log out</button>
 </main>
 
+<!-- The login and database library, uploaded next to this file -->
+<script src="supabase.js"></script>
 <script>
+  // Your Supabase project. The public key is meant to be in the page:
+  // the database rules, not this key, protect your data.
+  const SUPABASE_URL = "https://kpouolxxqkugjhkegppa.supabase.co";
+  const SUPABASE_KEY = "sb_publishable_iFSILwIvKeDQzIN-XdjN6A_HI2rSwSY";
+
   const currencies = ["QAR","USD","EUR","GBP","JPY","CNY","CHF","CAD","AUD","INR","SAR","TWD","AED","SGD"];
   const categories = ["Housing","Utilities and Connectivity","Food","Transport","Healthcare and Insurance","Personal and Lifestyle"];
-  // Expenses are saved in this browser, so they survive a reload
-  let expenses = [];
-  try {
-    const saved = JSON.parse(localStorage.getItem("expenses"));
-    if (Array.isArray(saved)) expenses = saved;
-  } catch (e) { /* nothing readable yet, so start empty */ }
-
-  function save() {
-    try { localStorage.setItem("expenses", JSON.stringify(expenses)); }
-    catch (e) { document.getElementById("error").textContent = "Could not save. This expense will be lost if you reload."; }
-  }
 
   const $ = id => document.getElementById(id);
+
+  let sb = null;          // the connection to Supabase
+  let user = null;        // who is logged in
+  let space = null;       // the budget being shown
+  let expenses = [];      // this budget's expenses, newest first
+  let HOME = "QAR";       // the budget's home currency
+  let budget = 0;         // the monthly budget, in the home currency
+  let started = false;    // true once the app has loaded for this user
+  let recovering = false; // true while choosing a new password
+  let busy = false;       // true while saving, so a double tap does nothing
+  let editing = null;     // the expense being changed, if any
+  let before = null;      // your dropdown choices before editing
+  let fetching = false, again = false;
+
+  // Show one of the three screens
+  function showView(name) {
+    ["loadingView", "authView", "app"].forEach(id => { $(id).hidden = id !== name; });
+  }
+  function say(element, text, good) {
+    element.textContent = text;
+    element.style.color = good ? "var(--text)" : "";
+  }
 
   // Fill the two dropdowns
   currencies.forEach(c => $("currency").add(new Option(c)));
@@ -104,15 +169,100 @@
   }
   $("date").value = today();
 
-  // Redraw the list from the expenses array
+  // Database rows use spent_on, the app uses date
+  const fromRow = r => ({
+    id: r.id,
+    user_id: r.user_id,
+    amount: Number(r.amount),
+    currency: r.currency,
+    category: r.category,
+    note: r.note || "",
+    date: r.spent_on,
+    created: r.created_at || "",
+    rate: r.rate == null ? null : Number(r.rate),
+    rateDate: r.rate_date || null
+  });
+  const byNewest = (a, b) => b.date.localeCompare(a.date) || b.created.localeCompare(a.created);
+
+  // An expense can be added up once it is in the home currency or has a saved rate
+  const hasRate = e => e.currency === HOME || (e.rate > 0 && e.rateDate === e.date);
+
+  // ---------- Loading your budget and expenses ----------
+
+  async function loadSpace() {
+    let r = await sb.from("spaces").select("*").order("created_at").limit(1);
+    if (r.error) throw r.error;
+    if (r.data.length) {
+      space = r.data[0];
+    } else {
+      r = await sb.from("spaces").insert({ name: "My budget" }).select().single();
+      if (r.error) throw r.error;
+      space = r.data;
+    }
+    HOME = space.home_currency;
+    budget = Number(space.monthly_budget) || 0;
+    $("budgetLabel").textContent = "Monthly budget (" + HOME + ")";
+    $("budget").value = budget || "";
+    $("budget").disabled = space.owner_id !== user.id; // only the owner changes the budget
+  }
+
+  async function loadExpenses() {
+    // The newest 1000 expenses. Older ones can get a "past months" view later.
+    const r = await sb.from("expenses").select("*").eq("space_id", space.id)
+      .order("spent_on", { ascending: false }).order("created_at", { ascending: false }).limit(1000);
+    if (r.error) throw r.error;
+    expenses = r.data.map(fromRow);
+  }
+
+  async function startApp(u) {
+    if (recovering || (started && user && user.id === u.id)) return;
+    started = true;
+    user = u;
+    showView("app");
+    $("who").textContent = "Signed in as " + (u.email || "your account");
+    $("retry").hidden = true;
+    say($("status"), "Loading your expenses...", true);
+    try {
+      await loadSpace();
+      await loadExpenses();
+    } catch (problem) {
+      started = false;
+      say($("status"), "Could not load your expenses. Check your connection and try again.", false);
+      $("retry").hidden = false;
+      return;
+    }
+    $("status").textContent = "";
+    checkImport();
+    showList();
+  }
+  $("retry").addEventListener("click", () => { if (user) startApp(user); });
+
+  // Clear everything when someone logs out
+  function resetState() {
+    user = null; space = null; expenses = []; started = false;
+    editing = null; before = null; HOME = "QAR"; budget = 0;
+    ["amount", "note", "budget"].forEach(id => { $(id).value = ""; });
+    $("date").value = today();
+    $("title").textContent = "Add an expense";
+    $("submit").textContent = "Add expense";
+    $("cancel").hidden = true;
+    ["error", "listError", "budgetError", "notice", "status"].forEach(id => { $(id).textContent = ""; });
+    $("importBox").hidden = true;
+    $("password").value = "";
+    // Wipe everything on screen, so the next person to log in never sees it
+    ["list", "totals", "categories"].forEach(id => $(id).replaceChildren());
+    ["grand", "left"].forEach(id => { $(id).textContent = ""; });
+    $("currencySummary").textContent = "By currency";
+  }
+
+  // ---------- Totals ----------
+
   // Add up this month's expenses, one subtotal per currency
   function showTotals() {
     const month = today().slice(0, 7); // for example 2026-12
-    const sums = {};
-    expenses.filter(e => e.date.startsWith(month)).forEach(e => {
-      sums[e.currency] = (sums[e.currency] || 0) + e.amount;
-    });
     const thisMonth = expenses.filter(e => e.date.startsWith(month));
+    const sums = {};
+    thisMonth.forEach(e => { sums[e.currency] = (sums[e.currency] || 0) + e.amount; });
     showGrand(thisMonth);
     showCategories(thisMonth);
     const rows = Object.entries(sums).map(([currency, sum]) => {
@@ -134,25 +284,11 @@
   }
 
   // Combined total in your home currency
-  const HOME = "QAR";
-  // Monthly budget in QAR, saved in this browser
-  let budget = 0;
-  try { budget = Number(localStorage.getItem("budget")) || 0; } catch (e) { /* no saved budget */ }
-  $("budget").value = budget || "";
-  $("budget").addEventListener("change", () => {
-    budget = Math.max(0, Number($("budget").value) || 0);
-    try { localStorage.setItem("budget", budget); } catch (e) { $("error").textContent = "Could not save the budget."; }
-    showTotals();
-  });
-
-  const keyFor = e => e.currency + " " + e.date;
-
   function showGrand(list) {
     let sum = 0;
     const missing = new Set();
     list.forEach(e => {
-      if (e.currency === HOME) sum += e.amount;
-      else if (e.rateKey === keyFor(e)) sum += e.amount * e.rate;
+      if (hasRate(e)) sum += e.currency === HOME ? e.amount : e.amount * e.rate;
       else missing.add(e.currency);
     });
     $("grand").textContent = HOME + " " + sum.toLocaleString("en", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -165,10 +301,8 @@
     const sums = {};
     let waiting = 0;
     list.forEach(e => {
-      let value = null;
-      if (e.currency === HOME) value = e.amount;
-      else if (e.rateKey === keyFor(e)) value = e.amount * e.rate;
-      if (value === null) { waiting++; return; }
+      if (!hasRate(e)) { waiting++; return; }
+      const value = e.currency === HOME ? e.amount : e.amount * e.rate;
       sums[e.category] = (sums[e.category] || 0) + value;
     });
     const rows = Object.entries(sums).sort((a, b) => b[1] - a[1]).map(([category, sum]) => {
@@ -201,23 +335,49 @@
     $("left").style.color = left < 0 && budget > 0 ? "var(--error)" : "";
   }
 
+  // The monthly budget, saved online. Only the owner can change it.
+  $("budget").addEventListener("change", async () => {
+    if (!space || !user || space.owner_id !== user.id) return;
+    const value = Math.round(Math.max(0, Number($("budget").value) || 0) * 100) / 100;
+    $("budgetError").textContent = "";
+    try {
+      const r = await sb.from("spaces").update({ monthly_budget: value }).eq("id", space.id).select().single();
+      if (r.error) throw r.error;
+      space = r.data;
+      budget = Number(space.monthly_budget) || 0;
+      $("budget").value = budget || "";
+    } catch (problem) {
+      $("budgetError").textContent = "Could not save the budget. Check your connection and try again.";
+      $("budget").value = budget || "";
+    }
+    showTotals();
+  });
+
+  // ---------- Exchange rates ----------
+
   // Fetch the rate for each expense's date and save it with the expense
-  let fetching = false, again = false;
   async function getRates() {
+    if (!user) return;
     if (fetching) { again = true; return; }
     fetching = true;
     showTotals();
     for (const e of [...expenses]) {
-      const key = keyFor(e);
-      if (e.currency === HOME || e.rateKey === key) continue;
+      if (!user) break;
+      if (hasRate(e)) continue;
+      const currency = e.currency, day = e.date;
       try {
-        const date = e.date > today() ? today() : e.date;
-        const reply = await fetch("https://api.frankfurter.dev/v2/rate/" + e.currency + "/" + HOME + "?date=" + date);
+        const date = day > today() ? today() : day;
+        const reply = await fetch("https://api.frankfurter.dev/v2/rate/" + currency + "/" + HOME + "?date=" + date);
         const data = await reply.json();
+        // Skip it if the expense was changed or deleted while we waited
+        if (!expenses.includes(e) || e.currency !== currency || e.date !== day) continue;
         if (reply.ok && data.rate > 0) {
           e.rate = data.rate;
-          e.rateKey = key;
-          save();
+          e.rateDate = day;
+          // You can only save changes to your own expenses
+          if (user && e.user_id === user.id) {
+            sb.from("expenses").update({ rate: e.rate, rate_date: day }).eq("id", e.id).then(() => {});
+          }
           showTotals();
         }
       } catch (problem) { /* offline: try again later */ }
@@ -227,6 +387,8 @@
     if (again) { again = false; getRates(); }
   }
   window.addEventListener("online", getRates);
+
+  // ---------- The list ----------
 
   function showList() {
     showTotals();
@@ -247,31 +409,43 @@
       remove.type = "button";
       remove.className = "remove";
       remove.textContent = "Delete";
-      remove.addEventListener("click", () => {
+      remove.addEventListener("click", async () => {
         if (remove.textContent === "Delete") { remove.textContent = "Confirm"; return; }
+        remove.disabled = true;
+        $("listError").textContent = "";
+        try {
+          const r = await sb.from("expenses").delete().eq("id", e.id).select();
+          if (r.error) throw r.error;
+          if (!r.data || !r.data.length) throw new Error("not allowed");
+        } catch (problem) {
+          remove.disabled = false;
+          remove.textContent = "Delete";
+          $("listError").textContent = "Could not delete it. Check your connection, and note that you can only delete expenses you added.";
+          return;
+        }
         expenses.splice(expenses.indexOf(e), 1);
         if (editing === e) stopEditing();
-        $("error").textContent = "";
         showList();
-        save();
       });
 
       const change = document.createElement("button");
       change.type = "button";
       change.className = "edit";
       change.textContent = "Edit";
+      change.disabled = e.user_id !== user.id; // you can only edit your own expenses
       change.addEventListener("click", () => startEditing(e));
 
       const actions = document.createElement("div");
       actions.className = "actions";
-      actions.append(change, remove);
+      actions.append(change);
+      if (e.user_id === user.id) actions.append(remove);
       item.append(details, amount, actions);
       return item;
     }));
   }
 
   // Tapping an empty area closes the phone's keypad
-  document.querySelector("main").addEventListener("click", event => {
+  document.addEventListener("click", event => {
     // A tap anywhere else cancels a waiting "Confirm"
     document.querySelectorAll(".remove").forEach(button => {
       if (button !== event.target) button.textContent = "Delete";
@@ -279,11 +453,7 @@
     if (!event.target.closest("input, select, label, button")) document.activeElement.blur();
   });
 
-  showList(); // show what was saved earlier
-
-  // Editing reuses the same form
-  let editing = null; // the expense being changed, if any
-  let before = null;  // your dropdown choices before editing
+  // ---------- Adding and editing ----------
 
   function startEditing(e) {
     if (!editing) before = { currency: $("currency").value, category: $("category").value };
@@ -311,22 +481,217 @@
   }
   $("cancel").addEventListener("click", stopEditing);
 
-  // When you tap "Add expense"
-  $("form").addEventListener("submit", event => {
+  // When you tap "Add expense" or "Save changes"
+  $("form").addEventListener("submit", async event => {
     event.preventDefault();
-    const amount = Number($("amount").value);
+    if (busy || !space) return;
+    const amount = Math.round(Number($("amount").value) * 100) / 100;
     if (!(amount > 0)) { $("error").textContent = "Enter an amount above zero."; return; }
     if (!$("date").value) { $("error").textContent = "Choose a date."; return; }
-    const entry = { amount, currency: $("currency").value, category: $("category").value, note: $("note").value.trim(), date: $("date").value };
-    if (editing) { Object.assign(editing, entry); stopEditing(); }
-    else expenses.unshift(entry);
+    const fields = { amount, currency: $("currency").value, category: $("category").value, note: $("note").value.trim(), spent_on: $("date").value };
+    busy = true;
+    $("submit").disabled = true;
     $("error").textContent = "";
-    document.activeElement.blur(); // close the keypad after adding
-    $("amount").value = "";
-    $("note").value = "";
-    showList(); // the currency stays on your last choice
-    save();
+    try {
+      if (editing) {
+        // A new currency or date needs a new exchange rate
+        if (editing.currency !== fields.currency || editing.date !== fields.spent_on) { fields.rate = null; fields.rate_date = null; }
+        const r = await sb.from("expenses").update(fields).eq("id", editing.id).select().single();
+        if (r.error) throw r.error;
+        Object.assign(editing, fromRow(r.data));
+        stopEditing();
+      } else {
+        const r = await sb.from("expenses").insert({ space_id: space.id, ...fields }).select().single();
+        if (r.error) throw r.error;
+        expenses.push(fromRow(r.data));
+        $("amount").value = "";
+        $("note").value = "";
+      }
+      expenses.sort(byNewest);
+      document.activeElement.blur(); // close the keypad after adding
+      showList(); // the currency stays on your last choice
+    } catch (problem) {
+      $("error").textContent = "Could not save. Check your connection and try again.";
+    } finally {
+      busy = false;
+      $("submit").disabled = false;
+    }
   });
+
+  // ---------- Bringing in expenses saved on this phone before logins ----------
+
+  const isDay = s => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && new Date(s + "T00:00:00Z").toISOString().slice(0, 10) === s;
+  const isOld = e => e && typeof e.amount === "number" && e.amount > 0 && e.amount < 1e11 && currencies.includes(e.currency)
+    && typeof e.category === "string" && e.category.length > 0 && e.category.length <= 60 && isDay(e.date);
+
+  function oldExpenses() {
+    try {
+      const saved = JSON.parse(localStorage.getItem("expenses"));
+      return Array.isArray(saved) ? saved.filter(isOld) : [];
+    } catch (e) { return []; }
+  }
+  const importFlag = () => "imported:" + user.id;
+
+  function checkImport() {
+    let done = false;
+    try { done = localStorage.getItem(importFlag()) !== null; } catch (e) { /* treat as not done */ }
+    const old = oldExpenses();
+    $("importBox").hidden = done || old.length === 0;
+    $("importText").textContent = "This phone has " + old.length + (old.length === 1 ? " expense" : " expenses")
+      + " saved from before you had an account. Import them into your online budget?";
+  }
+
+  $("importSkip").addEventListener("click", () => {
+    try { localStorage.setItem(importFlag(), "skipped"); } catch (e) { /* ignore */ }
+    $("importBox").hidden = true;
+  });
+
+  $("importButton").addEventListener("click", async () => {
+    const old = oldExpenses();
+    if (!old.length || !space) return;
+    $("importButton").disabled = true;
+    say($("notice"), "Importing...", true);
+    try {
+      const rows = old.map(e => {
+        const rated = e.rateKey === e.currency + " " + e.date && e.rate > 0;
+        return {
+          space_id: space.id,
+          amount: Math.round(e.amount * 100) / 100,
+          currency: e.currency,
+          category: e.category,
+          note: String(e.note || "").slice(0, 100),
+          spent_on: e.date,
+          rate: rated ? e.rate : null,
+          rate_date: rated ? e.date : null
+        };
+      });
+      const r = await sb.from("expenses").insert(rows); // one request: all or nothing
+      if (r.error) throw r.error;
+      // Bring the old budget across too, if you have not set one online
+      let oldBudget = 0;
+      try { oldBudget = Number(localStorage.getItem("budget")) || 0; } catch (e) { /* none */ }
+      if (budget === 0 && oldBudget > 0 && space.owner_id === user.id) {
+        await sb.from("spaces").update({ monthly_budget: Math.round(oldBudget * 100) / 100 }).eq("id", space.id);
+      }
+      try { localStorage.setItem(importFlag(), "imported"); } catch (e) { /* ignore */ }
+      await loadSpace();
+      await loadExpenses();
+      $("importBox").hidden = true;
+      say($("notice"), "Imported " + rows.length + (rows.length === 1 ? " expense." : " expenses."), true);
+      showList();
+    } catch (problem) {
+      say($("notice"), "Could not import. Nothing was changed. Check your connection and try again.", false);
+    }
+    $("importButton").disabled = false;
+  });
+
+  // ---------- Logging in ----------
+
+  function showLogin() {
+    showView("authView");
+    $("authForm").hidden = false;
+    $("resetForm").hidden = true;
+  }
+  function showReset() {
+    showView("authView");
+    $("authForm").hidden = true;
+    $("resetForm").hidden = false;
+  }
+  function authBusy(on) {
+    ["logIn", "signUp", "forgot"].forEach(id => { $(id).disabled = on; });
+  }
+  const backHere = () => location.origin + location.pathname;
+
+  $("authForm").addEventListener("submit", async event => {
+    event.preventDefault();
+    const email = $("email").value.trim(), password = $("password").value;
+    if (!email || !password) { say($("authMessage"), "Enter your email and password.", false); return; }
+    authBusy(true);
+    say($("authMessage"), "Logging in...", true);
+    try {
+      const r = await sb.auth.signInWithPassword({ email, password });
+      say($("authMessage"), r.error ? r.error.message : "", false);
+    } catch (problem) {
+      say($("authMessage"), "Could not connect. Check your internet and try again.", false);
+    }
+    authBusy(false);
+  });
+
+  $("signUp").addEventListener("click", async () => {
+    const email = $("email").value.trim(), password = $("password").value;
+    if (!email) { say($("authMessage"), "Enter your email.", false); return; }
+    if (password.length < 8) { say($("authMessage"), "Choose a password with at least 8 characters.", false); return; }
+    authBusy(true);
+    say($("authMessage"), "Creating your account...", true);
+    try {
+      const r = await sb.auth.signUp({ email, password, options: { emailRedirectTo: backHere() } });
+      if (r.error) say($("authMessage"), r.error.message, false);
+      else if (!r.data.session) say($("authMessage"), "Check your email and tap the confirmation link. Then come back and log in.", true);
+      else say($("authMessage"), "", true);
+    } catch (problem) {
+      say($("authMessage"), "Could not connect. Check your internet and try again.", false);
+    }
+    authBusy(false);
+  });
+
+  $("forgot").addEventListener("click", async () => {
+    const email = $("email").value.trim();
+    if (!email) { say($("authMessage"), "Enter your email first, then tap Forgot password.", false); return; }
+    authBusy(true);
+    try {
+      const r = await sb.auth.resetPasswordForEmail(email, { redirectTo: backHere() });
+      if (r.error) say($("authMessage"), r.error.message, false);
+      else say($("authMessage"), "If that email has an account, a link to reset the password is on its way.", true);
+    } catch (problem) {
+      say($("authMessage"), "Could not connect. Check your internet and try again.", false);
+    }
+    authBusy(false);
+  });
+
+  $("resetForm").addEventListener("submit", async event => {
+    event.preventDefault();
+    const password = $("newPassword").value;
+    if (password.length < 8) { say($("resetMessage"), "Choose a password with at least 8 characters.", false); return; }
+    $("savePassword").disabled = true;
+    try {
+      const r = await sb.auth.updateUser({ password });
+      if (r.error) { say($("resetMessage"), r.error.message, false); }
+      else {
+        $("newPassword").value = "";
+        recovering = false;
+        started = false;
+        startApp(r.data.user);
+      }
+    } catch (problem) {
+      say($("resetMessage"), "Could not connect. Check your internet and try again.", false);
+    }
+    $("savePassword").disabled = false;
+  });
+
+  $("logout").addEventListener("click", async () => {
+    try { await sb.auth.signOut(); } catch (problem) { /* the screen below still resets */ }
+    resetState();
+    showLogin();
+  });
+
+  // ---------- Start ----------
+
+  if (!window.supabase) {
+    showView("authView");
+    $("authForm").hidden = true;
+    say($("authMessage"), "Could not load the login service. Make sure supabase.js is uploaded next to index.html, then reload.", false);
+  } else {
+    sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+    sb.auth.onAuthStateChange((event, session) => {
+      // Wait a moment, because the library must not be called from inside this function
+      setTimeout(() => {
+        if (event === "PASSWORD_RECOVERY") { recovering = true; showReset(); return; }
+        if (event === "SIGNED_OUT") { resetState(); showLogin(); return; }
+        if (session && session.user && (event === "INITIAL_SESSION" || event === "SIGNED_IN")) startApp(session.user);
+        else if (event === "INITIAL_SESSION") showLogin();
+      }, 0);
+    });
+  }
 </script>
 </body>
 </html>
