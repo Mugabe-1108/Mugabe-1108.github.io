@@ -29,6 +29,7 @@
   button[hidden] { display:none; }
   #cancel { margin-top:.5rem; background:transparent; color:var(--text); border:1px solid var(--line); }
   .actions { display:flex; gap:.5rem; width:100%; justify-content:flex-end; }
+  #grand { font-size:1.6rem; font-weight:700; margin:0; }
   li .edit { width:auto; margin:0; background:transparent; color:var(--accent); border:1px solid var(--line); font-size:.85rem; }
   li { flex-wrap:wrap; display:flex; justify-content:space-between; gap:1rem; padding:.75rem 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
   li small { display:block; color:var(--muted); }
@@ -56,7 +57,9 @@
 
   <!-- 2. The list of what you added -->
   <h2>This month</h2>
+  <p id="grand"></p>
   <ul id="totals"></ul>
+  <p><small>Exchange rates: Frankfurter (frankfurter.dev). Your bank's rate may differ.</small></p>
 
   <h2>Your expenses</h2>
   <p id="empty">Nothing yet. Add your first expense above.</p>
@@ -99,6 +102,7 @@
     expenses.filter(e => e.date.startsWith(month)).forEach(e => {
       sums[e.currency] = (sums[e.currency] || 0) + e.amount;
     });
+    showGrand(expenses.filter(e => e.date.startsWith(month)));
     const rows = Object.entries(sums).map(([currency, sum]) => {
       const row = document.createElement("li");
       const name = document.createElement("span");
@@ -116,8 +120,50 @@
     $("totals").replaceChildren(...rows);
   }
 
+  // Combined total in your home currency
+  const HOME = "QAR";
+  const keyFor = e => e.currency + " " + e.date;
+
+  function showGrand(list) {
+    let sum = 0;
+    const missing = new Set();
+    list.forEach(e => {
+      if (e.currency === HOME) sum += e.amount;
+      else if (e.rateKey === keyFor(e)) sum += e.amount * e.rate;
+      else missing.add(e.currency);
+    });
+    $("grand").textContent = HOME + " " + sum.toLocaleString("en", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+      + (missing.size ? " (incomplete: waiting for " + [...missing].join(", ") + ")" : "");
+  }
+
+  // Fetch the rate for each expense's date and save it with the expense
+  let fetching = false, again = false;
+  async function getRates() {
+    if (fetching) { again = true; return; }
+    fetching = true;
+    for (const e of [...expenses]) {
+      const key = keyFor(e);
+      if (e.currency === HOME || e.rateKey === key) continue;
+      try {
+        const date = e.date > today() ? today() : e.date;
+        const reply = await fetch("https://api.frankfurter.dev/v2/rate/" + e.currency + "/" + HOME + "?date=" + date);
+        const data = await reply.json();
+        if (reply.ok && data.rate > 0) {
+          e.rate = data.rate;
+          e.rateKey = key;
+          save();
+          showTotals();
+        }
+      } catch (problem) { /* offline: try again later */ }
+    }
+    fetching = false;
+    if (again) { again = false; getRates(); }
+  }
+  window.addEventListener("online", getRates);
+
   function showList() {
     showTotals();
+    getRates();
     $("empty").hidden = expenses.length > 0;
     $("list").replaceChildren(...expenses.map(e => {
       const item = document.createElement("li");
