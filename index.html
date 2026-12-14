@@ -870,7 +870,7 @@
         "The scanner took too long and may have failed. Try again, or add it by hand.");
       if (r.error) throw r.error;
       const found = r.data && Array.isArray(r.data.expenses) ? r.data.expenses : [];
-      if (!user || space !== target) return;
+      if (!user || !space || space.id !== target.id) { $("scanStatus").textContent = ""; return; }
       if (!found.length) { say($("scanStatus"), "Found no expenses in that document. You can add it by hand.", false); return; }
       $("scanStatus").textContent = "";
       showScanReview(found, target);
