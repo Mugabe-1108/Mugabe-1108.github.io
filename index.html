@@ -31,6 +31,8 @@
   .actions { display:flex; gap:.5rem; width:100%; justify-content:flex-end; }
   #left { font-weight:600; margin:.25rem 0 1rem; }
   #grand { font-size:1.6rem; font-weight:700; margin:0; }
+  label[hidden] { display:none; }
+  li .hide-currency { width:auto; margin:0 0 0 .75rem; flex:none; background:transparent; color:var(--muted); border:1px solid var(--line); font-size:.85rem; min-height:2.2rem; }
   li .edit { width:auto; margin:0; background:transparent; color:var(--accent); border:1px solid var(--line); font-size:.85rem; }
   li { flex-wrap:wrap; display:flex; justify-content:space-between; gap:1rem; padding:.75rem 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
   li small { display:block; color:var(--muted); }
@@ -62,6 +64,7 @@
   <p id="left"></p>
   <label>Monthly budget (QAR) <input id="budget" type="number" inputmode="decimal" step="any" min="0" placeholder="Set a budget"></label>
   <ul id="totals"></ul>
+  <label id="addCurrencyLabel" hidden>Show a currency subtotal <select id="addCurrency"></select></label>
   <h2>By category</h2>
   <ul id="categories"></ul>
   <p><small>Exchange rates: Frankfurter (frankfurter.dev). Your bank's rate may differ.</small></p>
@@ -101,6 +104,21 @@
 
   // Redraw the list from the expenses array
   // Add up this month's expenses, one subtotal per currency
+  // Currencies you chose to see a subtotal for, saved in this browser
+  let shown = [];
+  try {
+    const saved = JSON.parse(localStorage.getItem("shownCurrencies"));
+    if (Array.isArray(saved)) shown = saved;
+  } catch (e) { /* nothing saved yet */ }
+  function saveShown() {
+    try { localStorage.setItem("shownCurrencies", JSON.stringify(shown)); } catch (e) { /* not saved */ }
+  }
+  $("addCurrency").addEventListener("change", () => {
+    const code = $("addCurrency").value;
+    if (code && !shown.includes(code)) { shown.push(code); saveShown(); }
+    showTotals();
+  });
+
   function showTotals() {
     const month = today().slice(0, 7); // for example 2026-12
     const sums = {};
@@ -110,21 +128,30 @@
     const thisMonth = expenses.filter(e => e.date.startsWith(month));
     showGrand(thisMonth);
     showCategories(thisMonth);
-    const rows = Object.entries(sums).map(([currency, sum]) => {
+    const rows = Object.entries(sums).filter(([currency]) => shown.includes(currency)).map(([currency, sum]) => {
       const row = document.createElement("li");
       const name = document.createElement("span");
       const total = document.createElement("strong");
       name.textContent = currency;
       total.textContent = sum.toLocaleString("en", { maximumFractionDigits: 2 });
-      row.append(name, total);
+      const hide = document.createElement("button");
+      hide.type = "button";
+      hide.className = "hide-currency";
+      hide.textContent = "Hide";
+      hide.addEventListener("click", () => {
+        shown = shown.filter(code => code !== currency);
+        saveShown();
+        showTotals();
+      });
+      row.append(name, total, hide);
       return row;
     });
-    if (!rows.length) {
-      const none = document.createElement("li");
-      none.textContent = "No expenses this month.";
-      rows.push(none);
-    }
     $("totals").replaceChildren(...rows);
+
+    // Offer only currencies you spent in this month and have not added yet
+    const choices = Object.keys(sums).filter(code => !shown.includes(code));
+    $("addCurrency").replaceChildren(new Option("Choose a currency...", ""), ...choices.map(code => new Option(code)));
+    $("addCurrencyLabel").hidden = choices.length === 0;
   }
 
   // Combined total in your home currency
