@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Expense tracker</title>
+<meta name="claude:search" content="A first-step expense tracker for phones. Enter an amount, currency, category, note and date, then see the expense in a list. The list is saved in the browser on that device.">
+<style>
+  /* Colors: light first, then dark */
+  :root { --bg:#eef3f1; --card:#ffffff; --text:#14302b; --muted:#546a65; --line:#c5d3cf; --accent:#0b6b58; --on-accent:#ffffff; --error:#a32626; color-scheme:light; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#0f1c19; --card:#182a26; --text:#e3efeb; --muted:#9db4ae; --line:#34504a; --accent:#5fd0b4; --on-accent:#07231d; --error:#ff9d9d; color-scheme:dark; } }
+  :root[data-theme="dark"] { --bg:#0f1c19; --card:#182a26; --text:#e3efeb; --muted:#9db4ae; --line:#34504a; --accent:#5fd0b4; --on-accent:#07231d; --error:#ff9d9d; color-scheme:dark; }
+
+  :root { box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px); }
+  html { scroll-padding-top:env(safe-area-inset-top,0px); }
+  *, *::before, *::after { box-sizing:inherit; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui, sans-serif; }
+  main { max-width:26rem; min-height:100vh; margin:0 auto; padding:1rem; }
+  h1 { font-size:1.4rem; margin:0 0 1rem; }
+  h2 { font-size:1.1rem; margin:1.5rem 0 .5rem; }
+  label { display:block; font-size:.9rem; color:var(--muted); margin-bottom:.75rem; }
+  input, select, button { display:block; width:100%; min-height:2.9rem; margin-top:.25rem; padding:.5rem .7rem; font:inherit; color:var(--text); background:var(--card); border:1px solid var(--line); border-radius:8px; }
+  .row { display:grid; grid-template-columns:2fr 1fr; gap:.75rem; }
+  #amount { font-size:1.6rem; font-weight:600; }
+  button { background:var(--accent); color:var(--on-accent); border:0; font-weight:600; }
+  :focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
+  #error { color:var(--error); min-height:1.5rem; margin:.25rem 0; }
+  ul { list-style:none; padding:0; margin:0; }
+  button[hidden] { display:none; }
+  #cancel { margin-top:.5rem; background:transparent; color:var(--text); border:1px solid var(--line); }
+  .actions { display:flex; gap:.5rem; width:100%; justify-content:flex-end; }
+  li .edit { width:auto; margin:0; background:transparent; color:var(--accent); border:1px solid var(--line); font-size:.85rem; }
+  li { flex-wrap:wrap; display:flex; justify-content:space-between; gap:1rem; padding:.75rem 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
+  li small { display:block; color:var(--muted); }
+  li strong { white-space:nowrap; margin-left:auto; }
+  li .remove { width:auto; flex:none; margin:0; align-self:center; background:transparent; color:var(--error); border:1px solid var(--line); font-size:.85rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Add an expense</h1>
+
+  <!-- 1. The form where you type -->
+  <form id="form" novalidate>
+    <div class="row">
+      <label>Amount <input id="amount" type="number" inputmode="decimal" step="any" min="0" placeholder="0.00"></label>
+      <label>Currency <select id="currency"></select></label>
+    </div>
+    <label>Category <select id="category"></select></label>
+    <label>Note (optional) <input id="note" type="text" maxlength="100"></label>
+    <label>Date <input id="date" type="date"></label>
+    <p id="error" role="alert"></p>
+    <button id="submit" type="submit">Add expense</button>
+    <button id="cancel" type="button" hidden>Cancel</button>
+  </form>
+
+  <!-- 2. The list of what you added -->
+  <h2>This month</h2>
+  <ul id="totals"></ul>
+
+  <h2>Your expenses</h2>
+  <p id="empty">Nothing yet. Add your first expense above.</p>
+  <ul id="list"></ul>
+</main>
+
+<script>
+  const currencies = ["QAR","USD","EUR","GBP","JPY","CNY","CHF","CAD","AUD","INR","SAR","TWD","AED","SGD"];
+  const categories = ["Housing","Utilities and Connectivity","Food","Transport","Healthcare and Insurance","Personal and Lifestyle"];
+  // Expenses are saved in this browser, so they survive a reload
+  let expenses = [];
+  try {
+    const saved = JSON.parse(localStorage.getItem("expenses"));
+    if (Array.isArray(saved)) expenses = saved;
+  } catch (e) { /* nothing readable yet, so start empty */ }
+
+  function save() {
+    try { localStorage.setItem("expenses", JSON.stringify(expenses)); }
+    catch (e) { document.getElementById("error").textContent = "Could not save. This expense will be lost if you reload."; }
+  }
+
+  const $ = id => document.getElementById(id);
+
+  // Fill the two dropdowns
+  currencies.forEach(c => $("currency").add(new Option(c)));
+  categories.forEach(c => $("category").add(new Option(c)));
+
+  // Today's date in your own time zone, as YYYY-MM-DD
+  function today() {
+    const d = new Date();
+    return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  }
+  $("date").value = today();
+
+  // Redraw the list from the expenses array
+  // Add up this month's expenses, one subtotal per currency
+  function showTotals() {
+    const month = today().slice(0, 7); // for example 2026-12
+    const sums = {};
+    expenses.filter(e => e.date.startsWith(month)).forEach(e => {
+      sums[e.currency] = (sums[e.currency] || 0) + e.amount;
+    });
+    const rows = Object.entries(sums).map(([currency, sum]) => {
+      const row = document.createElement("li");
+      const name = document.createElement("span");
+      const total = document.createElement("strong");
+      name.textContent = currency;
+      total.textContent = sum.toLocaleString("en", { maximumFractionDigits: 2 });
+      row.append(name, total);
+      return row;
+    });
+    if (!rows.length) {
+      const none = document.createElement("li");
+      none.textContent = "No expenses this month.";
+      rows.push(none);
+    }
+    $("totals").replaceChildren(...rows);
+  }
+
+  function showList() {
+    showTotals();
+    $("empty").hidden = expenses.length > 0;
+    $("list").replaceChildren(...expenses.map(e => {
+      const item = document.createElement("li");
+      const details = document.createElement("div");
+      const info = document.createElement("small");
+      const amount = document.createElement("strong");
+      details.textContent = e.category;
+      info.textContent = e.note ? e.date + ", " + e.note : e.date;
+      amount.textContent = e.currency + " " + e.amount.toLocaleString("en", { maximumFractionDigits: 2 });
+      details.append(info);
+
+      // Delete needs two taps, so one slip does not remove anything
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "remove";
+      remove.textContent = "Delete";
+      remove.addEventListener("click", () => {
+        if (remove.textContent === "Delete") { remove.textContent = "Confirm"; return; }
+        expenses.splice(expenses.indexOf(e), 1);
+        if (editing === e) stopEditing();
+        $("error").textContent = "";
+        showList();
+        save();
+      });
+
+      const change = document.createElement("button");
+      change.type = "button";
+      change.className = "edit";
+      change.textContent = "Edit";
+      change.addEventListener("click", () => startEditing(e));
+
+      const actions = document.createElement("div");
+      actions.className = "actions";
+      actions.append(change, remove);
+      item.append(details, amount, actions);
+      return item;
+    }));
+  }
+
+  // Tapping an empty area closes the phone's keypad
+  document.querySelector("main").addEventListener("click", event => {
+    // A tap anywhere else cancels a waiting "Confirm"
+    document.querySelectorAll(".remove").forEach(button => {
+      if (button !== event.target) button.textContent = "Delete";
+    });
+    if (!event.target.closest("input, select, label, button")) document.activeElement.blur();
+  });
+
+  showList(); // show what was saved earlier
+
+  // Editing reuses the same form
+  let editing = null; // the expense being changed, if any
+  let before = null;  // your dropdown choices before editing
+
+  function startEditing(e) {
+    if (!editing) before = { currency: $("currency").value, category: $("category").value };
+    editing = e;
+    ["amount", "currency", "category", "note", "date"].forEach(key => { $(key).value = e[key]; });
+    $("title").textContent = "Edit expense";
+    $("submit").textContent = "Save changes";
+    $("cancel").hidden = false;
+    $("error").textContent = "";
+    $("title").scrollIntoView();
+  }
+
+  function stopEditing() {
+    if (!editing) return;
+    editing = null;
+    $("amount").value = "";
+    $("note").value = "";
+    $("currency").value = before.currency;
+    $("category").value = before.category;
+    $("date").value = today();
+    $("title").textContent = "Add an expense";
+    $("submit").textContent = "Add expense";
+    $("cancel").hidden = true;
+    $("error").textContent = "";
+  }
+  $("cancel").addEventListener("click", stopEditing);
+
+  // When you tap "Add expense"
+  $("form").addEventListener("submit", event => {
+    event.preventDefault();
+    const amount = Number($("amount").value);
+    if (!(amount > 0)) { $("error").textContent = "Enter an amount above zero."; return; }
+    if (!$("date").value) { $("error").textContent = "Choose a date."; return; }
+    const entry = { amount, currency: $("currency").value, category: $("category").value, note: $("note").value.trim(), date: $("date").value };
+    if (editing) { Object.assign(editing, entry); stopEditing(); }
+    else expenses.unshift(entry);
+    $("error").textContent = "";
+    document.activeElement.blur(); // close the keypad after adding
+    $("amount").value = "";
+    $("note").value = "";
+    showList(); // the currency stays on your last choice
+    save();
+  });
+</script>
+</body>
+</html>
