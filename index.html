@@ -40,6 +40,7 @@
   #scanBox, #scanReview { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:.75rem 1rem; margin:0 0 1rem; }
   #scanBox p, #scanReview p { margin:.5rem 0 0; }
   #scanStatus, #scanError { min-height:1.5rem; }
+  #emailNote { min-height:1.5rem; margin:.5rem 0; }
   #scanError { color:var(--error); }
   .scanCard { border-top:1px solid var(--line); padding-top:.5rem; margin-top:.75rem; }
   .scanCard .keep { display:flex; align-items:center; gap:.5rem; color:var(--text); font-weight:600; }
@@ -53,6 +54,7 @@
   #grand { font-size:1.6rem; font-weight:700; margin:0; }
   details { margin:.5rem 0 1rem; }
   summary { display:flex; align-items:center; min-height:2.9rem; cursor:pointer; font-weight:600; }
+  li .mail { width:auto; margin:0; background:transparent; color:var(--accent); border:1px solid var(--line); font-size:.85rem; }
   li .edit { width:auto; margin:0; background:transparent; color:var(--accent); border:1px solid var(--line); font-size:.85rem; }
   li { flex-wrap:wrap; display:flex; justify-content:space-between; gap:1rem; padding:.75rem 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
   li small { display:block; color:var(--muted); }
@@ -162,6 +164,13 @@
   </details>
   <h2>By category</h2>
   <ul id="categories"></ul>
+  <h2>Send by email</h2>
+  <label>Send to (optional) <input id="emailTo" type="email" inputmode="email" autocomplete="email" autocapitalize="none" placeholder="name@example.com"></label>
+  <div class="pair">
+    <button id="emailSummary" type="button">Email summary</button>
+    <button id="copySummary" type="button" class="secondary">Copy summary</button>
+  </div>
+  <p id="emailNote" role="status"></p>
   <p><small>Exchange rates: Frankfurter (frankfurter.dev). Your bank's rate may differ.</small></p>
 
   <!-- 3. The list of what you added -->
@@ -417,6 +426,7 @@
     showView("app");
     $("who").textContent = "Signed in as " + (u.email || "your account");
     $("retry").hidden = true;
+    try { $("emailTo").value = localStorage.getItem(emailKey()) || ""; } catch (x) { /* none */ }
     say($("status"), "Loading your expenses...", true);
     try {
       await loadSpaces();
@@ -495,6 +505,8 @@
     ["error", "listError", "budgetError", "notice", "status", "queueNote"].forEach(id => { $(id).textContent = ""; });
     $("importBox").hidden = true;
     $("queueNote").hidden = true;
+    $("emailTo").value = "";
+    $("emailNote").textContent = "";
     $("scanReview").hidden = true;
     $("scanBox").hidden = false;
     $("scanCards").replaceChildren();
@@ -708,9 +720,19 @@
       change.disabled = e.user_id !== user.id || !!e.pending; // you can only edit your own expenses
       change.addEventListener("click", () => startEditing(e));
 
+      const mail = document.createElement("button");
+      mail.type = "button";
+      mail.className = "mail";
+      mail.textContent = "Email";
+      mail.addEventListener("click", () => {
+        const to = recipient();
+        if (to === null) return;
+        openMail(to, "Expense: " + e.currency + " " + money(e.amount) + ", " + e.category, oneExpenseText(e));
+      });
+
       const actions = document.createElement("div");
       actions.className = "actions";
-      actions.append(change);
+      actions.append(change, mail);
       if (e.user_id === user.id) actions.append(remove);
       item.append(details, amount, actions);
       return item;
@@ -802,6 +824,89 @@
       $("submit").disabled = false;
     }
   });
+
+  // ---------- Sending by email ----------
+  // The email opens in your own mail app, ready to send. Nothing goes through our server.
+
+  const money = n => n.toLocaleString("en", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const emailKey = () => "emailto:" + (user ? user.id : "");
+  const validEmail = text => /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(text);
+
+  function openMail(to, subject, body) {
+    const a = document.createElement("a");
+    a.href = "mailto:" + (to || "") + "?subject=" + encodeURIComponent(subject) + "&body=" + encodeURIComponent(body.replace(/\n/g, "\r\n"));
+    a.click();
+  }
+  // The address to send to: empty is fine (you type it in your mail app), a wrong one is not
+  function recipient() {
+    const to = $("emailTo").value.trim();
+    if (to && !validEmail(to)) { say($("emailNote"), "That email address does not look right.", false); return null; }
+    try { localStorage.setItem(emailKey(), to); } catch (x) { /* ignore */ }
+    $("emailNote").textContent = "";
+    return to;
+  }
+
+  function oneExpenseText(e) {
+    const who = members.length > 1 || e.user_id !== user.id ? (names[e.user_id] || "Former member") : "";
+    return ["Amount: " + e.currency + " " + money(e.amount), "Category: " + e.category, "Date: " + e.date,
+      e.note ? "Note: " + e.note : "", who ? "Added by: " + who : "", "Budget: " + space.name].filter(Boolean).join("\n");
+  }
+
+  // The monthly summary as plain text. Long lists are shortened to fit an email link.
+  function summaryText(maxLines) {
+    const month = today().slice(0, 7);
+    const list = expenses.filter(e => e.date.startsWith(month)).sort((a, b) => a.date.localeCompare(b.date));
+    const label = new Date(today() + "T00:00:00").toLocaleString("en", { month: "long", year: "numeric" });
+    let sum = 0, waiting = 0;
+    const cats = {}, currs = {};
+    list.forEach(e => {
+      currs[e.currency] = (currs[e.currency] || 0) + e.amount;
+      if (!hasRate(e)) { waiting++; return; }
+      const value = e.currency === HOME ? e.amount : e.amount * e.rate;
+      sum += value;
+      cats[e.category] = (cats[e.category] || 0) + value;
+    });
+    const lines = [space.name + ": " + label, "",
+      "Total: " + HOME + " " + money(sum) + (waiting ? " (" + waiting + (waiting === 1 ? " expense" : " expenses") + " not included yet, waiting for a rate)" : "")];
+    if (budget > 0) {
+      const left = budget - sum;
+      lines.push("Budget: " + HOME + " " + money(budget), left >= 0 ? "Left: " + HOME + " " + money(left) : "Over budget by " + HOME + " " + money(-left));
+    }
+    const catRows = Object.entries(cats).sort((a, b) => b[1] - a[1]);
+    if (catRows.length) lines.push("", "By category (" + HOME + "):", ...catRows.map(([c, v]) => "- " + c + ": " + money(v)));
+    const currRows = Object.entries(currs);
+    if (currRows.length > 1 || (currRows.length === 1 && currRows[0][0] !== HOME)) lines.push("", "By currency:", ...currRows.map(([c, v]) => "- " + c + ": " + money(v)));
+    if (list.length) {
+      const shown = maxLines && list.length > maxLines ? list.slice(0, maxLines) : list;
+      lines.push("", "Expenses (" + list.length + "):", ...shown.map(e => {
+        const who = members.length > 1 || e.user_id !== user.id ? " | " + (names[e.user_id] || "Former member") : "";
+        return e.date + " | " + e.currency + " " + money(e.amount) + " | " + e.category + (e.note ? " | " + e.note : "") + who;
+      }));
+      if (shown.length < list.length) lines.push("... and " + (list.length - shown.length) + " more. Use Copy summary for the full list.");
+    } else lines.push("", "No expenses this month.");
+    return { text: lines.join("\n"), subject: space.name + ": expenses for " + label };
+  }
+
+  $("emailSummary").addEventListener("click", () => {
+    if (!space) return;
+    const to = recipient();
+    if (to === null) return;
+    let n = 40, built = summaryText(n);
+    // Mail links break when too long, so shorten the list until it fits
+    while (n > 0 && encodeURIComponent(built.text).length + encodeURIComponent(built.subject).length > 1700) { n = Math.floor(n / 2); built = summaryText(n); }
+    openMail(to, built.subject, built.text);
+  });
+  $("copySummary").addEventListener("click", async () => {
+    if (!space) return;
+    const built = summaryText(0);
+    try {
+      await navigator.clipboard.writeText(built.subject + "\n\n" + built.text);
+      say($("emailNote"), "Copied. Paste it into any message.", true);
+    } catch (problem) {
+      say($("emailNote"), "Could not copy. Use Email summary instead.", false);
+    }
+  });
+  $("emailTo").addEventListener("change", () => { recipient(); });
 
   // ---------- Scanning a document ----------
 
