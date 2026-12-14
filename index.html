@@ -256,6 +256,23 @@
     const h = [...b].map(x => x.toString(16).padStart(2, "0")).join("");
     return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
   }
+  // A copy of what you last saw, so the app can open with no connection
+  let offlineMode = false;
+  const snapKey = () => "snap:" + (user ? user.id : "");
+  function saveSnap() {
+    if (!user || !space || offlineMode) return;
+    try {
+      localStorage.setItem(snapKey(), JSON.stringify({ spaces, spaceId: space.id, tab,
+        expenses: expenses.filter(e => !e.pending), members }));
+    } catch (problem) { /* storage full: skip */ }
+  }
+  function readSnap() {
+    try {
+      const x = JSON.parse(localStorage.getItem(snapKey()) || "null");
+      if (x && Array.isArray(x.spaces) && Array.isArray(x.expenses) && Array.isArray(x.members) && x.spaces.find(y => y.id === x.spaceId)) return x;
+    } catch (problem) { /* none */ }
+    return null;
+  }
   function pendingExpense(item) {
     const f = item.fields;
     return { id: item.id, user_id: user.id, amount: Number(f.amount), currency: f.currency, category: f.category,
@@ -376,10 +393,26 @@
       await loadMembers();
     } catch (problem) {
       started = false;
+      const snap = !navigator.onLine || !problem || !problem.code ? readSnap() : null;
+      if (snap) {
+        // No connection: show what this phone saved last time
+        offlineMode = true;
+        spaces = snap.spaces; tab = snap.tab === "shared" ? "shared" : "personal";
+        space = spaces.find(x => x.id === snap.spaceId);
+        members = snap.members;
+        showMembers();
+        expenses = snap.expenses.concat(readQueue().filter(x => x.space_id === space.id).map(pendingExpense)).sort(byNewest);
+        applySpace();
+        showList();
+        say($("status"), "No connection. Showing what was saved on this phone. You can still add expenses.", false);
+        $("retry").hidden = false;
+        return;
+      }
       say($("status"), "Could not load your expenses. Check your connection and try again.", false);
       $("retry").hidden = false;
       return;
     }
+    offlineMode = false;
     $("status").textContent = "";
     checkImport();
     showJoin();
@@ -411,12 +444,15 @@
     }
     return saved;
   }
-  window.addEventListener("online", () => { flushQueue(true); });
+  window.addEventListener("online", () => {
+    if (offlineMode && user) { offlineMode = false; startApp(user); } else flushQueue(true);
+  });
 
   $("retry").addEventListener("click", () => { if (user) startApp(user); });
 
   // Clear everything when someone logs out
   function resetState() {
+    offlineMode = false;
     user = null; space = null; spaces = []; members = []; names = {}; expenses = []; started = false; tab = "personal";
     editing = null; before = null; HOME = "QAR"; budget = 0;
     ["amount", "note", "budget"].forEach(id => { $(id).value = ""; });
@@ -582,6 +618,7 @@
   function showList() {
     showTotals();
     getRates();
+    saveSnap();
     const waiting = readQueue().length;
     $("queueNote").hidden = !waiting;
     $("queueNote").textContent = waiting + (waiting === 1 ? " expense is" : " expenses are") + " saved on this phone and will be sent when you have a connection.";
@@ -1076,6 +1113,16 @@
   document.addEventListener("visibilitychange", refresh);
   window.addEventListener("focus", refresh);
 
+  // The login this phone already holds, used only when there is no connection
+  function savedUser() {
+    try {
+      const key = "sb-" + new URL(SUPABASE_URL).hostname.split(".")[0] + "-auth-token";
+      const x = JSON.parse(localStorage.getItem(key) || "null");
+      const u = x && (x.user || (x.currentSession && x.currentSession.user));
+      return u && typeof u.id === "string" ? u : null;
+    } catch (problem) { return null; }
+  }
+
   // ---------- Logging in ----------
 
   function showLogin() {
@@ -1175,13 +1222,18 @@
     say($("authMessage"), "Could not load the login service. Make sure supabase.js is uploaded next to index.html, then reload.", false);
   } else {
     sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+    if ("serviceWorker" in navigator) window.addEventListener("load", () => { navigator.serviceWorker.register("sw.js").catch(() => {}); });
     sb.auth.onAuthStateChange((event, session) => {
       // Wait a moment, because the library must not be called from inside this function
       setTimeout(() => {
         if (event === "PASSWORD_RECOVERY") { recovering = true; showReset(); return; }
         if (event === "SIGNED_OUT") { resetState(); showLogin(); return; }
         if (session && session.user && (event === "INITIAL_SESSION" || event === "SIGNED_IN")) startApp(session.user);
-        else if (event === "INITIAL_SESSION") showLogin();
+        else if (event === "INITIAL_SESSION") {
+          // With no connection the library may not hand back the saved login: read it ourselves
+          const saved = navigator.onLine ? null : savedUser();
+          if (saved) startApp(saved); else showLogin();
+        }
       }, 0);
     });
   }
