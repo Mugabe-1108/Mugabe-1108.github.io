@@ -28,6 +28,11 @@
   :focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
   #error, #authMessage, #resetMessage, #listError, #budgetError, #sharedError { color:var(--error); min-height:1.5rem; margin:.25rem 0; }
   #status, #notice { margin:.5rem 0; }
+  #tabs { display:grid; grid-template-columns:1fr 1fr; gap:.5rem; margin:0 0 1rem; }
+  #tabs button { margin:0; background:transparent; color:var(--text); border:1px solid var(--line); }
+  #tabs button[aria-pressed="true"] { background:var(--accent); color:var(--on-accent); border-color:var(--accent); }
+  #privateNote { margin:0 0 .5rem; }
+  #createError { color:var(--error); min-height:1.5rem; margin:.25rem 0; }
   #importBox, #joinBox { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:.75rem 1rem; margin:0 0 1rem; }
   #importBox p, #joinBox p { margin:0 0 .5rem; }
   ul { list-style:none; padding:0; margin:0; }
@@ -74,6 +79,11 @@
 
 <!-- Screen 3: the expense tracker -->
 <main id="app" hidden>
+  <div id="tabs" role="group" aria-label="Budget">
+    <button id="tabPersonal" type="button" aria-pressed="true">My budget</button>
+    <button id="tabShared" type="button" aria-pressed="false">Shared</button>
+  </div>
+  <label id="pickerLabel" hidden>Shared budget <select id="spacePicker"></select></label>
   <p id="status" role="status"></p>
   <button id="retry" type="button" class="secondary" hidden>Try again</button>
 
@@ -90,6 +100,8 @@
   </div>
   <p id="notice" role="status"></p>
 
+  <div id="content">
+  <p id="privateNote"><small>Only you can see this budget.</small></p>
   <h1 id="title">Add an expense</h1>
 
   <!-- 1. The form where you type -->
@@ -125,9 +137,19 @@
   <p id="listError" role="alert"></p>
   <p id="empty">Nothing yet. Add your first expense above.</p>
   <ul id="list"></ul>
+  </div>
 
+  <div id="sharedEmpty" hidden>
+    <h2>Create a shared budget</h2>
+    <p>Share a budget with your partner or family. Your own budget stays private and is never part of it.</p>
+    <label>Name <input id="newSharedName" type="text" maxlength="60" placeholder="Family"></label>
+    <p id="createError" role="alert"></p>
+    <button id="createShared" type="button">Create shared budget</button>
+    <p><small>Have an invitation link? Open it on this phone to join.</small></p>
+  </div>
+
+  <div id="sharedSection" hidden>
   <h2>Shared budget</h2>
-  <label id="pickerLabel" hidden>Budget <select id="spacePicker"></select></label>
   <label>Budget name <input id="spaceName" type="text" maxlength="60"></label>
   <label>Your name in this budget <input id="myName" type="text" maxlength="60"></label>
   <p id="sharedError" role="alert"></p>
@@ -143,6 +165,7 @@
     <p><small>The link works once and expires in 7 days. Anyone who opens it can join and see every expense in this budget, so send it only to someone you trust.</small></p>
   </div>
   <button id="leave" type="button" class="secondary drop" data-label="Leave this budget" hidden>Leave this budget</button>
+  </div>
 
   <h2>Account</h2>
   <p><small id="who"></small></p>
@@ -168,6 +191,8 @@
   let space = null;       // the budget being shown
   let members = [];       // who is in this budget
   let names = {};         // member id -> name
+  let tab = "personal";   // which page is open: "personal" or "shared"
+  let switching = false;  // true while changing pages
   let expenses = [];      // this budget's expenses, newest first
   let HOME = "QAR";       // the budget's home currency
   let budget = 0;         // the monthly budget, in the home currency
@@ -219,27 +244,70 @@
   // ---------- Loading your budget and expenses ----------
 
   const choiceKey = () => "space:" + user.id;
+  const personalSpace = () => spaces.find(x => x.kind === "personal") || null;
+  const sharedSpaces = () => spaces.filter(x => x.kind === "shared");
 
-  // Load every budget you belong to, and show the one you chose last
+  // Load every budget you belong to, and open the one you used last
   async function loadSpaces(preferId) {
     let r = await sb.from("spaces").select("*").order("created_at");
     if (r.error) throw r.error;
     let list = r.data;
-    if (!list.length) {
-      r = await sb.from("spaces").insert({ name: "My budget" }).select().single();
-      if (r.error) throw r.error;
-      list = [r.data];
+    if (!list.some(x => x.kind === "personal")) {
+      const made = await sb.from("spaces").insert({ name: "My budget", kind: "personal" }).select().single();
+      if (made.error) {
+        // Another tab may have just made it, so look again
+        r = await sb.from("spaces").select("*").order("created_at");
+        if (r.error) throw r.error;
+        list = r.data;
+        if (!list.some(x => x.kind === "personal")) throw made.error;
+      } else {
+        list.push(made.data);
+      }
     }
-    let remembered = null;
-    try { remembered = localStorage.getItem(choiceKey()); } catch (e) { /* none */ }
     spaces = list;
-    space = list.find(x => x.id === preferId) || list.find(x => x.id === remembered) || list[0];
+    let remembered = null, rememberedTab = null;
+    try {
+      remembered = localStorage.getItem(choiceKey());
+      rememberedTab = localStorage.getItem("tab:" + user.id);
+    } catch (e) { /* none */ }
+    const wanted = spaces.find(x => x.id === preferId);
+    if (wanted) {
+      tab = wanted.kind;
+      space = wanted;
+    } else if (rememberedTab === "shared") {
+      tab = "shared";
+      space = sharedSpaces().find(x => x.id === remembered) || sharedSpaces()[0] || null;
+    } else {
+      tab = "personal";
+      space = personalSpace();
+    }
     applySpace();
   }
 
-  // Show the chosen budget's settings
+  // Show the open page and the budget on it
   function applySpace() {
-    try { localStorage.setItem(choiceKey(), space.id); } catch (e) { /* ignore */ }
+    const personal = tab === "personal";
+    try {
+      localStorage.setItem("tab:" + user.id, tab);
+      if (space && !personal) localStorage.setItem(choiceKey(), space.id);
+    } catch (e) { /* ignore */ }
+    $("tabPersonal").setAttribute("aria-pressed", String(personal));
+    $("tabShared").setAttribute("aria-pressed", String(!personal));
+    $("content").hidden = !space;
+    $("privateNote").hidden = !personal;
+    $("sharedEmpty").hidden = personal || !!space;
+    $("sharedSection").hidden = personal || !space;
+    const shared = sharedSpaces();
+    $("spacePicker").replaceChildren(
+      ...shared.map(x => new Option(x.name + (x.owner_id === user.id ? "" : " (shared with you)"), x.id)),
+      new Option("New shared budget...", "__new"));
+    $("spacePicker").value = space && !personal ? space.id : "__new";
+    $("pickerLabel").hidden = personal || shared.length === 0;
+    if (!space) {
+      budget = 0;
+      $("budget").value = "";
+      return;
+    }
     HOME = space.home_currency;
     budget = Number(space.monthly_budget) || 0;
     $("budgetLabel").textContent = "Monthly budget (" + HOME + ")";
@@ -250,9 +318,6 @@
     $("myName").value = names[user.id] || "";
     $("inviteBox").hidden = true;
     $("leave").textContent = "Leave this budget";
-    $("spacePicker").replaceChildren(...spaces.map(x => new Option(x.name + (x.owner_id === user.id ? "" : " (shared with you)"), x.id)));
-    $("spacePicker").value = space.id;
-    $("pickerLabel").hidden = spaces.length < 2;
   }
 
   async function fetchExpenses(id) {
@@ -267,8 +332,8 @@
     if (r.error) throw r.error;
     return r.data;
   }
-  async function loadExpenses() { expenses = await fetchExpenses(space.id); }
-  async function loadMembers() { members = await fetchMembers(space.id); showMembers(); }
+  async function loadExpenses() { expenses = space ? await fetchExpenses(space.id) : []; }
+  async function loadMembers() { members = space ? await fetchMembers(space.id) : []; showMembers(); }
 
   async function startApp(u) {
     if (recovering || (started && user && user.id === u.id)) return;
@@ -297,7 +362,7 @@
 
   // Clear everything when someone logs out
   function resetState() {
-    user = null; space = null; spaces = []; members = []; names = {}; expenses = []; started = false;
+    user = null; space = null; spaces = []; members = []; names = {}; expenses = []; started = false; tab = "personal";
     editing = null; before = null; HOME = "QAR"; budget = 0;
     ["amount", "note", "budget"].forEach(id => { $(id).value = ""; });
     $("date").value = today();
@@ -309,7 +374,11 @@
     $("joinBox").hidden = true;
     $("inviteBox").hidden = true;
     $("sharedError").textContent = "";
-    ["spaceName", "myName"].forEach(id => { $(id).value = ""; });
+    ["spaceName", "myName", "newSharedName"].forEach(id => { $(id).value = ""; });
+    $("createError").textContent = "";
+    $("content").hidden = false;
+    $("sharedEmpty").hidden = true;
+    $("sharedSection").hidden = true;
     $("spacePicker").replaceChildren();
     $("pickerLabel").hidden = true;
     $("password").value = "";
@@ -601,6 +670,7 @@
     let done = false;
     try { done = localStorage.getItem(importFlag()) !== null; } catch (e) { /* treat as not done */ }
     const old = oldExpenses();
+    if (tab !== "personal" || !space) { $("importBox").hidden = true; return; }
     $("importBox").hidden = done || old.length === 0;
     $("importText").textContent = "This phone has " + old.length + (old.length === 1 ? " expense" : " expenses")
       + " saved from before you had an account. Import them into \u201c" + space.name + "\u201d?";
@@ -654,6 +724,7 @@
 
   // Show who is in this budget
   function showMembers() {
+    if (!space) return;
     const owner = space.owner_id === user.id;
     names = {};
     members.forEach(m => { names[m.user_id] = m.display_name; });
@@ -727,28 +798,79 @@
     }
   });
 
-  // Switch between budgets
-  $("spacePicker").addEventListener("change", async () => {
-    const chosen = spaces.find(x => x.id === $("spacePicker").value);
-    if (!chosen || chosen.id === space.id) return;
-    $("sharedError").textContent = "";
+  // Open a budget, or the "create a shared budget" page when there is none.
+  // Everything is fetched first, so a failure leaves the current page untouched.
+  async function openSpace(target, newTab) {
+    let newExpenses = [], newMembers = [];
+    if (target) [newExpenses, newMembers] = await Promise.all([fetchExpenses(target.id), fetchMembers(target.id)]);
+    if (editing) stopEditing();
+    tab = newTab;
+    space = target;
+    expenses = newExpenses;
+    members = newMembers;
+    names = {};
+    members.forEach(m => { names[m.user_id] = m.display_name; });
+    ["listError", "budgetError", "sharedError", "createError", "notice"].forEach(id => { $(id).textContent = ""; });
+    applySpace();
+    showMembers();
+    checkImport();
+    showList();
+  }
+
+  // The two pages: your own budget, and shared budgets
+  async function switchTab(name) {
+    if (name === tab || switching || !user) return;
+    switching = true;
     try {
-      // Fetch everything first, so a failure leaves the old budget untouched
-      const [newExpenses, newMembers] = await Promise.all([fetchExpenses(chosen.id), fetchMembers(chosen.id)]);
-      if (editing) stopEditing();
-      space = chosen;
-      expenses = newExpenses;
-      members = newMembers;
-      names = {};
-      members.forEach(m => { names[m.user_id] = m.display_name; });
-      applySpace();
-      showMembers();
-      checkImport();
-      showList();
+      if (name === "personal") {
+        await openSpace(personalSpace(), "personal");
+      } else {
+        let remembered = null;
+        try { remembered = localStorage.getItem(choiceKey()); } catch (e) { /* none */ }
+        const list = sharedSpaces();
+        await openSpace(list.find(x => x.id === remembered) || list[0] || null, "shared");
+      }
     } catch (problem) {
-      $("spacePicker").value = space.id;
-      say($("sharedError"), "Could not open that budget. Check your connection and try again.", false);
+      say($("notice"), "Could not open it. Check your connection and try again.", false);
     }
+    switching = false;
+  }
+  $("tabPersonal").addEventListener("click", () => switchTab("personal"));
+  $("tabShared").addEventListener("click", () => switchTab("shared"));
+
+  // Switch between shared budgets, or start a new one
+  $("spacePicker").addEventListener("change", async () => {
+    const value = $("spacePicker").value;
+    try {
+      if (value === "__new") {
+        await openSpace(null, "shared");
+      } else {
+        const chosen = spaces.find(x => x.id === value);
+        if (!chosen || (space && chosen.id === space.id)) return;
+        await openSpace(chosen, "shared");
+      }
+    } catch (problem) {
+      $("spacePicker").value = space ? space.id : "__new";
+      say($("notice"), "Could not open that budget. Check your connection and try again.", false);
+    }
+  });
+
+  // Create a shared budget. Your own budget is never part of it.
+  $("createShared").addEventListener("click", async () => {
+    const name = $("newSharedName").value.trim().slice(0, 60);
+    if (!name) { say($("createError"), "Give the budget a name, such as Family.", false); return; }
+    $("createShared").disabled = true;
+    $("createError").textContent = "";
+    try {
+      const r = await sb.from("spaces").insert({ name, kind: "shared" }).select().single();
+      if (r.error) throw r.error;
+      spaces.push(r.data);
+      $("newSharedName").value = "";
+      await openSpace(r.data, "shared");
+    } catch (problem) {
+      say($("createError"), "Could not create it. Check your connection and try again.", false);
+    }
+    $("createShared").disabled = false;
   });
 
   // Invite someone with a one-time link (owner only)
@@ -787,9 +909,10 @@
     try {
       const r = await sb.from("space_members").delete().eq("space_id", space.id).eq("user_id", user.id).select();
       if (r.error || !r.data || !r.data.length) throw new Error("failed");
-      await loadSpaces();
+      await loadSpaces(personalSpace().id);
       await loadExpenses();
       await loadMembers();
+      checkImport();
       showList();
       say($("notice"), "You left the budget.", true);
     } catch (problem) {
