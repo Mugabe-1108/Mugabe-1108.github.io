@@ -29,6 +29,7 @@
   button[hidden] { display:none; }
   #cancel { margin-top:.5rem; background:transparent; color:var(--text); border:1px solid var(--line); }
   .actions { display:flex; gap:.5rem; width:100%; justify-content:flex-end; }
+  #left { font-weight:600; margin:.25rem 0 1rem; }
   #grand { font-size:1.6rem; font-weight:700; margin:0; }
   li .edit { width:auto; margin:0; background:transparent; color:var(--accent); border:1px solid var(--line); font-size:.85rem; }
   li { flex-wrap:wrap; display:flex; justify-content:space-between; gap:1rem; padding:.75rem 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
@@ -58,6 +59,8 @@
   <!-- 2. The list of what you added -->
   <h2>This month</h2>
   <p id="grand"></p>
+  <p id="left"></p>
+  <label>Monthly budget (QAR) <input id="budget" type="number" inputmode="decimal" step="any" min="0" placeholder="Set a budget"></label>
   <ul id="totals"></ul>
   <p><small>Exchange rates: Frankfurter (frankfurter.dev). Your bank's rate may differ.</small></p>
 
@@ -122,6 +125,16 @@
 
   // Combined total in your home currency
   const HOME = "QAR";
+  // Monthly budget in QAR, saved in this browser
+  let budget = 0;
+  try { budget = Number(localStorage.getItem("budget")) || 0; } catch (e) { /* no saved budget */ }
+  $("budget").value = budget || "";
+  $("budget").addEventListener("change", () => {
+    budget = Math.max(0, Number($("budget").value) || 0);
+    try { localStorage.setItem("budget", budget); } catch (e) { $("error").textContent = "Could not save the budget."; }
+    showTotals();
+  });
+
   const keyFor = e => e.currency + " " + e.date;
 
   function showGrand(list) {
@@ -134,6 +147,15 @@
     });
     $("grand").textContent = HOME + " " + sum.toLocaleString("en", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
       + (!missing.size ? "" : fetching ? " (updating total...)" : " (incomplete: no rate for " + [...missing].join(", ") + ")");
+    showLeft(sum, missing.size > 0);
+  }
+
+  // Show how much of the budget is left
+  function showLeft(sum, partial) {
+    const money = n => HOME + " " + Math.abs(n).toLocaleString("en", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const left = budget - sum;
+    $("left").textContent = budget > 0 ? (left >= 0 ? "Left: " + money(left) : "Over budget by " + money(left)) + (partial ? " (may change)" : "") : "";
+    $("left").style.color = left < 0 && budget > 0 ? "var(--error)" : "";
   }
 
   // Fetch the rate for each expense's date and save it with the expense
