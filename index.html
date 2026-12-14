@@ -62,6 +62,8 @@
   <p id="left"></p>
   <label>Monthly budget (QAR) <input id="budget" type="number" inputmode="decimal" step="any" min="0" placeholder="Set a budget"></label>
   <ul id="totals"></ul>
+  <h2>By category</h2>
+  <ul id="categories"></ul>
   <p><small>Exchange rates: Frankfurter (frankfurter.dev). Your bank's rate may differ.</small></p>
 
   <h2>Your expenses</h2>
@@ -105,7 +107,9 @@
     expenses.filter(e => e.date.startsWith(month)).forEach(e => {
       sums[e.currency] = (sums[e.currency] || 0) + e.amount;
     });
-    showGrand(expenses.filter(e => e.date.startsWith(month)));
+    const thisMonth = expenses.filter(e => e.date.startsWith(month));
+    showGrand(thisMonth);
+    showCategories(thisMonth);
     const rows = Object.entries(sums).map(([currency, sum]) => {
       const row = document.createElement("li");
       const name = document.createElement("span");
@@ -148,6 +152,39 @@
     $("grand").textContent = HOME + " " + sum.toLocaleString("en", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
       + (!missing.size ? "" : fetching ? " (updating total...)" : " (incomplete: no rate for " + [...missing].join(", ") + ")");
     showLeft(sum, missing.size > 0);
+  }
+
+  // Add up this month's spending per category, in your home currency
+  function showCategories(list) {
+    const sums = {};
+    let waiting = 0;
+    list.forEach(e => {
+      let value = null;
+      if (e.currency === HOME) value = e.amount;
+      else if (e.rateKey === keyFor(e)) value = e.amount * e.rate;
+      if (value === null) { waiting++; return; }
+      sums[e.category] = (sums[e.category] || 0) + value;
+    });
+    const rows = Object.entries(sums).sort((a, b) => b[1] - a[1]).map(([category, sum]) => {
+      const row = document.createElement("li");
+      const name = document.createElement("span");
+      const total = document.createElement("strong");
+      name.textContent = category;
+      total.textContent = HOME + " " + sum.toLocaleString("en", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      row.append(name, total);
+      return row;
+    });
+    if (waiting) {
+      const note = document.createElement("li");
+      note.textContent = waiting + (waiting === 1 ? " expense is" : " expenses are") + " not included yet (waiting for a rate).";
+      rows.push(note);
+    }
+    if (!rows.length) {
+      const none = document.createElement("li");
+      none.textContent = "No expenses this month.";
+      rows.push(none);
+    }
+    $("categories").replaceChildren(...rows);
   }
 
   // Show how much of the budget is left
