@@ -35,6 +35,17 @@
   #createError { color:var(--error); min-height:1.5rem; margin:.25rem 0; }
   #importBox, #joinBox { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:.75rem 1rem; margin:0 0 1rem; }
   #importBox p, #joinBox p { margin:0 0 .5rem; }
+  .pair { display:grid; grid-template-columns:1fr 1fr; gap:.5rem; }
+  .pair button { margin:0; }
+  #scanBox, #scanReview { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:.75rem 1rem; margin:0 0 1rem; }
+  #scanBox p, #scanReview p { margin:.5rem 0 0; }
+  #scanStatus, #scanError { min-height:1.5rem; }
+  #scanError { color:var(--error); }
+  .scanCard { border-top:1px solid var(--line); padding-top:.5rem; margin-top:.75rem; }
+  .scanCard .keep { display:flex; align-items:center; gap:.5rem; color:var(--text); font-weight:600; }
+  .scanCard .keep input { width:auto; min-height:0; margin:0; }
+  .scanCard .unsure { border-color:var(--error); border-width:2px; }
+  .scanCard .hint { color:var(--error); margin:-.5rem 0 .5rem; display:block; }
   ul { list-style:none; padding:0; margin:0; }
   #cancel { margin-top:.5rem; background:transparent; color:var(--text); border:1px solid var(--line); }
   .actions { display:flex; gap:.5rem; width:100%; justify-content:flex-end; }
@@ -103,6 +114,26 @@
 
   <div id="content">
   <p id="privateNote"><small>Only you can see this budget.</small></p>
+  <section id="scanBox">
+    <strong>Scan a document</strong>
+    <p><small>Receipt, invoice, bill or statement. We read it and fill in the details. You check them before anything is saved.</small></p>
+    <div class="pair">
+      <button id="scanPhoto" type="button">Take photo</button>
+      <button id="scanChoose" type="button" class="secondary">Photo or PDF</button>
+    </div>
+    <input id="scanCamera" type="file" accept="image/*" capture="environment" hidden>
+    <input id="scanFile" type="file" accept="image/*,application/pdf" hidden>
+    <p id="scanStatus" role="status"></p>
+    <p><small>The file is sent to an AI service only to be read, and is not kept.</small></p>
+  </section>
+  <section id="scanReview" hidden>
+    <strong>Check what we found</strong>
+    <p id="scanTarget"></p>
+    <div id="scanCards"></div>
+    <p id="scanError" role="alert"></p>
+    <button id="scanSave" type="button">Save expenses</button>
+    <button id="scanDiscard" type="button" class="secondary">Discard</button>
+  </section>
   <h1 id="title">Add an expense</h1>
 
   <!-- 1. The form where you type -->
@@ -453,6 +484,7 @@
   // Clear everything when someone logs out
   function resetState() {
     offlineMode = false;
+    scanTarget = null;
     user = null; space = null; spaces = []; members = []; names = {}; expenses = []; started = false; tab = "personal";
     editing = null; before = null; HOME = "QAR"; budget = 0;
     ["amount", "note", "budget"].forEach(id => { $(id).value = ""; });
@@ -463,6 +495,11 @@
     ["error", "listError", "budgetError", "notice", "status", "queueNote"].forEach(id => { $(id).textContent = ""; });
     $("importBox").hidden = true;
     $("queueNote").hidden = true;
+    $("scanReview").hidden = true;
+    $("scanBox").hidden = false;
+    $("scanCards").replaceChildren();
+    $("scanStatus").textContent = "";
+    $("scanError").textContent = "";
     $("joinBox").hidden = true;
     $("inviteBox").hidden = true;
     $("sharedError").textContent = "";
@@ -765,6 +802,195 @@
       $("submit").disabled = false;
     }
   });
+
+  // ---------- Scanning a document ----------
+
+  const readBase64 = file => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+  const localProblem = text => Object.assign(new Error(text), { local: true });
+
+  // Photos are shrunk first, so they upload fast and stay under the size limit
+  async function prepareFile(file) {
+    if (file.type === "application/pdf") {
+      if (file.size > 5e6) throw localProblem("That PDF is over 5 MB. Try a smaller one, or a photo of it.");
+      return { mime: file.type, data: await readBase64(file) };
+    }
+    if (!/^image\//.test(file.type)) throw localProblem("Choose a photo or a PDF.");
+    if (window.createImageBitmap) {
+      try {
+        const bitmap = await createImageBitmap(file);
+        const scale = Math.min(1, 2400 / Math.max(bitmap.width, bitmap.height));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise(done => canvas.toBlob(done, "image/jpeg", 0.85));
+        if (blob) return { mime: "image/jpeg", data: await readBase64(blob) };
+      } catch (problem) { /* use the original below */ }
+    }
+    if (!["image/jpeg", "image/png", "image/webp", "image/gif"].includes(file.type) || file.size > 5e6) {
+      throw localProblem("Could not read that photo. Try a JPG or PNG under 5 MB.");
+    }
+    return { mime: file.type, data: await readBase64(file) };
+  }
+
+  async function scanMessage(problem) {
+    if (problem && problem.local) return problem.message;
+    try {
+      if (problem && problem.context && typeof problem.context.json === "function") {
+        const body = await problem.context.json();
+        if (body && body.error) return body.error;
+      }
+    } catch (x) { /* fall through */ }
+    return "Could not scan it. Check your connection and try again, or add it by hand.";
+  }
+
+  let scanning = false, scanTarget = null;
+  function scanButtons(off) { ["scanPhoto", "scanChoose"].forEach(id => { $(id).disabled = off; }); }
+
+  async function scan(file) {
+    if (!file || scanning || !space || !user) return;
+    if (!navigator.onLine) { say($("scanStatus"), "Scanning needs a connection. You can add it by hand.", false); return; }
+    scanning = true;
+    scanButtons(true);
+    const target = space;
+    say($("scanStatus"), "Reading the document...", true);
+    try {
+      const sent = await prepareFile(file);
+      const r = await sb.functions.invoke("scan-document", { body: { ...sent, today: today() } });
+      if (r.error) throw r.error;
+      const found = r.data && Array.isArray(r.data.expenses) ? r.data.expenses : [];
+      if (!user || space !== target) return;
+      if (!found.length) { say($("scanStatus"), "Found no expenses in that document. You can add it by hand.", false); return; }
+      $("scanStatus").textContent = "";
+      showScanReview(found, target);
+    } catch (problem) {
+      say($("scanStatus"), await scanMessage(problem), false);
+    } finally {
+      scanning = false;
+      scanButtons(false);
+    }
+  }
+
+  function scanField(labelText, input, unsure, hint) {
+    const label = document.createElement("label");
+    label.append(labelText, input);
+    if (unsure) { input.classList.add("unsure"); }
+    if (unsure || hint) {
+      const note = document.createElement("small");
+      note.className = "hint";
+      note.textContent = hint || "Please check this.";
+      label.append(note);
+    }
+    return label;
+  }
+  function showScanReview(found, target) {
+    scanTarget = target;
+    $("scanTarget").textContent = "Saving to: " + target.name + ". Change anything that is wrong, and untick what you don't want.";
+    $("scanError").textContent = "";
+    $("scanCards").replaceChildren(...found.map((e, i) => {
+      const card = document.createElement("div");
+      card.className = "scanCard";
+      const keepLabel = document.createElement("label");
+      keepLabel.className = "keep";
+      const keep = document.createElement("input");
+      keep.type = "checkbox"; keep.checked = true; keep.className = "f-keep";
+      keepLabel.append(keep, found.length > 1 ? "Expense " + (i + 1) : "Expense");
+      const bad = name => !!(e.unsure && e.unsure.includes(name));
+      const amount = document.createElement("input");
+      amount.type = "number"; amount.inputMode = "decimal"; amount.step = "any"; amount.min = "0"; amount.className = "f-amount";
+      amount.value = e.amount > 0 ? String(e.amount) : "";
+      const currency = document.createElement("select");
+      currency.className = "f-currency";
+      currency.add(new Option("Choose...", ""));
+      currencies.forEach(c => currency.add(new Option(c)));
+      currency.value = e.currency || "";
+      const category = document.createElement("select");
+      category.className = "f-category";
+      category.add(new Option("Choose...", ""));
+      categories.forEach(c => category.add(new Option(c)));
+      category.value = e.category || "";
+      const date = document.createElement("input");
+      date.type = "date"; date.className = "f-date"; date.value = e.date || "";
+      const note = document.createElement("input");
+      note.type = "text"; note.maxLength = 100; note.className = "f-note"; note.value = e.note || "";
+      const seen = e.currency ? "" : (e.currency_seen ? "The document says " + e.currency_seen + ", which is not on the list. Choose the closest one." : "");
+      card.append(keepLabel,
+        scanField("Amount", amount, bad("amount") || !(e.amount > 0)),
+        scanField("Currency", currency, bad("currency") || !e.currency, seen),
+        scanField("Category", category, bad("category") || !e.category),
+        scanField("Date", date, bad("date") || !e.date),
+        scanField("Note", note, false));
+      return card;
+    }));
+    $("scanBox").hidden = true;
+    $("scanReview").hidden = false;
+    $("scanReview").scrollIntoView();
+  }
+
+  function closeScanReview() {
+    scanTarget = null;
+    $("scanReview").hidden = true;
+    $("scanBox").hidden = false;
+    $("scanCards").replaceChildren();
+    $("scanError").textContent = "";
+  }
+  $("scanDiscard").addEventListener("click", closeScanReview);
+
+  let savingScan = false;
+  $("scanSave").addEventListener("click", async () => {
+    if (savingScan || !scanTarget || !user) return;
+    const target = scanTarget;
+    const rows = [];
+    let invalid = 0;
+    for (const card of $("scanCards").children) {
+      if (!card.querySelector(".f-keep").checked) continue;
+      const amount = Math.round(Number(card.querySelector(".f-amount").value) * 100) / 100;
+      const fields = { amount, currency: card.querySelector(".f-currency").value, category: card.querySelector(".f-category").value,
+        note: card.querySelector(".f-note").value.trim().slice(0, 100), spent_on: card.querySelector(".f-date").value };
+      const good = amount > 0 && amount < 1e11 && currencies.includes(fields.currency) && categories.includes(fields.category) && isDay(fields.spent_on);
+      card.querySelectorAll(".f-amount, .f-currency, .f-category, .f-date").forEach(x => x.classList.remove("unsure"));
+      if (!good) {
+        invalid++;
+        if (!(amount > 0)) card.querySelector(".f-amount").classList.add("unsure");
+        if (!fields.currency) card.querySelector(".f-currency").classList.add("unsure");
+        if (!fields.category) card.querySelector(".f-category").classList.add("unsure");
+        if (!isDay(fields.spent_on)) card.querySelector(".f-date").classList.add("unsure");
+        continue;
+      }
+      rows.push({ id: newId(), space_id: target.id, ...fields });
+    }
+    if (invalid) { $("scanError").textContent = "Fill in the highlighted fields, or untick that expense."; return; }
+    if (!rows.length) { $("scanError").textContent = "Nothing is ticked. Tick an expense to save it, or choose Discard."; return; }
+    savingScan = true;
+    $("scanSave").disabled = true;
+    $("scanError").textContent = "";
+    try {
+      const r = await sb.from("expenses").insert(rows).select(); // one request: all or nothing
+      if (r.error) throw r.error;
+      if (space && space.id === target.id) { expenses.push(...r.data.map(fromRow)); expenses.sort(byNewest); }
+      closeScanReview();
+      say($("notice"), "Saved " + rows.length + (rows.length === 1 ? " expense" : " expenses") + " to " + target.name + ".", true);
+      showList();
+    } catch (problem) {
+      $("scanError").textContent = "Could not save. Nothing was changed. Check your connection and try again.";
+    } finally {
+      savingScan = false;
+      $("scanSave").disabled = false;
+    }
+  });
+
+  $("scanPhoto").addEventListener("click", () => $("scanCamera").click());
+  $("scanChoose").addEventListener("click", () => $("scanFile").click());
+  ["scanCamera", "scanFile"].forEach(id => $(id).addEventListener("change", () => {
+    const file = $(id).files && $(id).files[0];
+    $(id).value = ""; // so the same file can be chosen again
+    scan(file);
+  }));
 
   // ---------- Bringing in expenses saved on this phone before logins ----------
 
