@@ -811,6 +811,10 @@
     reader.onerror = reject;
     reader.readAsDataURL(file);
   });
+  const withTimeout = (promise, ms, text) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Object.assign(new Error(text), { local: true })), ms);
+    promise.then(v => { clearTimeout(timer); resolve(v); }, e => { clearTimeout(timer); reject(e); });
+  });
   const localProblem = text => Object.assign(new Error(text), { local: true });
 
   // Photos are shrunk first, so they upload fast and stay under the size limit
@@ -822,13 +826,13 @@
     if (!/^image\//.test(file.type)) throw localProblem("Choose a photo or a PDF.");
     if (window.createImageBitmap) {
       try {
-        const bitmap = await createImageBitmap(file);
+        const bitmap = await withTimeout(createImageBitmap(file), 10000, "slow");
         const scale = Math.min(1, 2400 / Math.max(bitmap.width, bitmap.height));
         const canvas = document.createElement("canvas");
         canvas.width = Math.max(1, Math.round(bitmap.width * scale));
         canvas.height = Math.max(1, Math.round(bitmap.height * scale));
         canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-        const blob = await new Promise(done => canvas.toBlob(done, "image/jpeg", 0.85));
+        const blob = await withTimeout(new Promise(done => canvas.toBlob(done, "image/jpeg", 0.85)), 10000, "slow");
         if (blob) return { mime: "image/jpeg", data: await readBase64(blob) };
       } catch (problem) { /* use the original below */ }
     }
@@ -858,10 +862,12 @@
     scanning = true;
     scanButtons(true);
     const target = space;
-    say($("scanStatus"), "Reading the document...", true);
+    say($("scanStatus"), "Preparing the photo...", true);
     try {
-      const sent = await prepareFile(file);
-      const r = await sb.functions.invoke("scan-document", { body: { ...sent, today: today() } });
+      const sent = await withTimeout(prepareFile(file), 30000, "Could not prepare that file. Try a different photo.");
+      say($("scanStatus"), "Reading the document... (can take up to a minute)", true);
+      const r = await withTimeout(sb.functions.invoke("scan-document", { body: { ...sent, today: today() } }), 90000,
+        "The scanner took too long and may have failed. Try again, or add it by hand.");
       if (r.error) throw r.error;
       const found = r.data && Array.isArray(r.data.expenses) ? r.data.expenses : [];
       if (!user || space !== target) return;
