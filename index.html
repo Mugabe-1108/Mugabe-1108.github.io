@@ -26,10 +26,10 @@
   button:disabled { opacity:.6; }
   button.secondary { margin-top:.5rem; background:transparent; color:var(--text); border:1px solid var(--line); }
   :focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
-  #error, #authMessage, #resetMessage, #listError, #budgetError { color:var(--error); min-height:1.5rem; margin:.25rem 0; }
+  #error, #authMessage, #resetMessage, #listError, #budgetError, #sharedError { color:var(--error); min-height:1.5rem; margin:.25rem 0; }
   #status, #notice { margin:.5rem 0; }
-  #importBox { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:.75rem 1rem; margin:0 0 1rem; }
-  #importBox p { margin:0 0 .5rem; }
+  #importBox, #joinBox { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:.75rem 1rem; margin:0 0 1rem; }
+  #importBox p, #joinBox p { margin:0 0 .5rem; }
   ul { list-style:none; padding:0; margin:0; }
   #cancel { margin-top:.5rem; background:transparent; color:var(--text); border:1px solid var(--line); }
   .actions { display:flex; gap:.5rem; width:100%; justify-content:flex-end; }
@@ -41,6 +41,7 @@
   li { flex-wrap:wrap; display:flex; justify-content:space-between; gap:1rem; padding:.75rem 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
   li small { display:block; color:var(--muted); }
   li strong { white-space:nowrap; margin-left:auto; }
+  li .drop { width:auto; flex:none; margin:0; align-self:center; background:transparent; color:var(--error); border:1px solid var(--line); font-size:.85rem; }
   li .remove { width:auto; flex:none; margin:0; align-self:center; background:transparent; color:var(--error); border:1px solid var(--line); font-size:.85rem; }
 </style>
 </head>
@@ -54,6 +55,7 @@
 <!-- Screen 2: log in, create an account, or choose a new password -->
 <main id="authView" hidden>
   <h1>Expense tracker</h1>
+  <p id="inviteNote" hidden>You have been invited to a shared budget. Log in or create an account, then choose Join.</p>
   <form id="authForm" novalidate>
     <label>Email <input id="email" type="email" inputmode="email" autocomplete="email" autocapitalize="none"></label>
     <label>Password <input id="password" type="password" autocomplete="current-password"></label>
@@ -74,6 +76,12 @@
 <main id="app" hidden>
   <p id="status" role="status"></p>
   <button id="retry" type="button" class="secondary" hidden>Try again</button>
+
+  <div id="joinBox" hidden>
+    <p>You have been invited to join a shared budget. Everyone in it sees the expenses you add there, and you see theirs.</p>
+    <button id="joinButton" type="button">Join the budget</button>
+    <button id="joinSkip" type="button" class="secondary">No thanks</button>
+  </div>
 
   <div id="importBox" hidden>
     <p id="importText"></p>
@@ -118,6 +126,24 @@
   <p id="empty">Nothing yet. Add your first expense above.</p>
   <ul id="list"></ul>
 
+  <h2>Shared budget</h2>
+  <label id="pickerLabel" hidden>Budget <select id="spacePicker"></select></label>
+  <label>Budget name <input id="spaceName" type="text" maxlength="60"></label>
+  <label>Your name in this budget <input id="myName" type="text" maxlength="60"></label>
+  <p id="sharedError" role="alert"></p>
+  <details>
+    <summary id="membersSummary">Members</summary>
+    <ul id="members"></ul>
+  </details>
+  <button id="invite" type="button" class="secondary" hidden>Invite someone</button>
+  <div id="inviteBox" hidden>
+    <label>Invitation link <input id="inviteLink" type="text" readonly></label>
+    <button id="copyInvite" type="button" class="secondary">Copy link</button>
+    <button id="shareInvite" type="button" class="secondary" hidden>Share link</button>
+    <p><small>The link works once and expires in 7 days. Anyone who opens it can join and see every expense in this budget, so send it only to someone you trust.</small></p>
+  </div>
+  <button id="leave" type="button" class="secondary drop" data-label="Leave this budget" hidden>Leave this budget</button>
+
   <h2>Account</h2>
   <p><small id="who"></small></p>
   <button id="logout" type="button" class="secondary">Log out</button>
@@ -138,7 +164,10 @@
 
   let sb = null;          // the connection to Supabase
   let user = null;        // who is logged in
+  let spaces = [];        // every budget you belong to
   let space = null;       // the budget being shown
+  let members = [];       // who is in this budget
+  let names = {};         // member id -> name
   let expenses = [];      // this budget's expenses, newest first
   let HOME = "QAR";       // the budget's home currency
   let budget = 0;         // the monthly budget, in the home currency
@@ -189,30 +218,57 @@
 
   // ---------- Loading your budget and expenses ----------
 
-  async function loadSpace() {
-    let r = await sb.from("spaces").select("*").order("created_at").limit(1);
+  const choiceKey = () => "space:" + user.id;
+
+  // Load every budget you belong to, and show the one you chose last
+  async function loadSpaces(preferId) {
+    let r = await sb.from("spaces").select("*").order("created_at");
     if (r.error) throw r.error;
-    if (r.data.length) {
-      space = r.data[0];
-    } else {
+    let list = r.data;
+    if (!list.length) {
       r = await sb.from("spaces").insert({ name: "My budget" }).select().single();
       if (r.error) throw r.error;
-      space = r.data;
+      list = [r.data];
     }
+    let remembered = null;
+    try { remembered = localStorage.getItem(choiceKey()); } catch (e) { /* none */ }
+    spaces = list;
+    space = list.find(x => x.id === preferId) || list.find(x => x.id === remembered) || list[0];
+    applySpace();
+  }
+
+  // Show the chosen budget's settings
+  function applySpace() {
+    try { localStorage.setItem(choiceKey(), space.id); } catch (e) { /* ignore */ }
     HOME = space.home_currency;
     budget = Number(space.monthly_budget) || 0;
     $("budgetLabel").textContent = "Monthly budget (" + HOME + ")";
     $("budget").value = budget || "";
     $("budget").disabled = space.owner_id !== user.id; // only the owner changes the budget
+    $("spaceName").value = space.name;
+    $("spaceName").disabled = space.owner_id !== user.id;
+    $("myName").value = names[user.id] || "";
+    $("inviteBox").hidden = true;
+    $("leave").textContent = "Leave this budget";
+    $("spacePicker").replaceChildren(...spaces.map(x => new Option(x.name + (x.owner_id === user.id ? "" : " (shared with you)"), x.id)));
+    $("spacePicker").value = space.id;
+    $("pickerLabel").hidden = spaces.length < 2;
   }
 
-  async function loadExpenses() {
+  async function fetchExpenses(id) {
     // The newest 1000 expenses. Older ones can get a "past months" view later.
-    const r = await sb.from("expenses").select("*").eq("space_id", space.id)
+    const r = await sb.from("expenses").select("*").eq("space_id", id)
       .order("spent_on", { ascending: false }).order("created_at", { ascending: false }).limit(1000);
     if (r.error) throw r.error;
-    expenses = r.data.map(fromRow);
+    return r.data.map(fromRow);
   }
+  async function fetchMembers(id) {
+    const r = await sb.from("space_members").select("*").eq("space_id", id).order("joined_at");
+    if (r.error) throw r.error;
+    return r.data;
+  }
+  async function loadExpenses() { expenses = await fetchExpenses(space.id); }
+  async function loadMembers() { members = await fetchMembers(space.id); showMembers(); }
 
   async function startApp(u) {
     if (recovering || (started && user && user.id === u.id)) return;
@@ -223,8 +279,9 @@
     $("retry").hidden = true;
     say($("status"), "Loading your expenses...", true);
     try {
-      await loadSpace();
+      await loadSpaces();
       await loadExpenses();
+      await loadMembers();
     } catch (problem) {
       started = false;
       say($("status"), "Could not load your expenses. Check your connection and try again.", false);
@@ -233,13 +290,14 @@
     }
     $("status").textContent = "";
     checkImport();
+    showJoin();
     showList();
   }
   $("retry").addEventListener("click", () => { if (user) startApp(user); });
 
   // Clear everything when someone logs out
   function resetState() {
-    user = null; space = null; expenses = []; started = false;
+    user = null; space = null; spaces = []; members = []; names = {}; expenses = []; started = false;
     editing = null; before = null; HOME = "QAR"; budget = 0;
     ["amount", "note", "budget"].forEach(id => { $(id).value = ""; });
     $("date").value = today();
@@ -248,9 +306,15 @@
     $("cancel").hidden = true;
     ["error", "listError", "budgetError", "notice", "status"].forEach(id => { $(id).textContent = ""; });
     $("importBox").hidden = true;
+    $("joinBox").hidden = true;
+    $("inviteBox").hidden = true;
+    $("sharedError").textContent = "";
+    ["spaceName", "myName"].forEach(id => { $(id).value = ""; });
+    $("spacePicker").replaceChildren();
+    $("pickerLabel").hidden = true;
     $("password").value = "";
     // Wipe everything on screen, so the next person to log in never sees it
-    ["list", "totals", "categories"].forEach(id => $(id).replaceChildren());
+    ["list", "totals", "categories", "members"].forEach(id => $(id).replaceChildren());
     ["grand", "left"].forEach(id => { $(id).textContent = ""; });
     $("currencySummary").textContent = "By currency";
   }
@@ -400,7 +464,8 @@
       const info = document.createElement("small");
       const amount = document.createElement("strong");
       details.textContent = e.category;
-      info.textContent = e.note ? e.date + ", " + e.note : e.date;
+      const who = members.length > 1 || e.user_id !== user.id ? " \u00b7 " + (names[e.user_id] || "Former member") : "";
+      info.textContent = (e.note ? e.date + ", " + e.note : e.date) + who;
       amount.textContent = e.currency + " " + e.amount.toLocaleString("en", { maximumFractionDigits: 2 });
       details.append(info);
 
@@ -447,8 +512,8 @@
   // Tapping an empty area closes the phone's keypad
   document.addEventListener("click", event => {
     // A tap anywhere else cancels a waiting "Confirm"
-    document.querySelectorAll(".remove").forEach(button => {
-      if (button !== event.target) button.textContent = "Delete";
+    document.querySelectorAll(".remove, .drop").forEach(button => {
+      if (button !== event.target) button.textContent = button.dataset.label || "Delete";
     });
     if (!event.target.closest("input, select, label, button")) document.activeElement.blur();
   });
@@ -538,7 +603,7 @@
     const old = oldExpenses();
     $("importBox").hidden = done || old.length === 0;
     $("importText").textContent = "This phone has " + old.length + (old.length === 1 ? " expense" : " expenses")
-      + " saved from before you had an account. Import them into your online budget?";
+      + " saved from before you had an account. Import them into \u201c" + space.name + "\u201d?";
   }
 
   $("importSkip").addEventListener("click", () => {
@@ -574,7 +639,7 @@
         await sb.from("spaces").update({ monthly_budget: Math.round(oldBudget * 100) / 100 }).eq("id", space.id);
       }
       try { localStorage.setItem(importFlag(), "imported"); } catch (e) { /* ignore */ }
-      await loadSpace();
+      await loadSpaces(space.id);
       await loadExpenses();
       $("importBox").hidden = true;
       say($("notice"), "Imported " + rows.length + (rows.length === 1 ? " expense." : " expenses."), true);
@@ -585,10 +650,235 @@
     $("importButton").disabled = false;
   });
 
+  // ---------- Shared budgets ----------
+
+  // Show who is in this budget
+  function showMembers() {
+    const owner = space.owner_id === user.id;
+    names = {};
+    members.forEach(m => { names[m.user_id] = m.display_name; });
+    $("membersSummary").textContent = "Members (" + members.length + ")";
+    $("invite").hidden = !owner;
+    $("leave").hidden = owner; // the owner cannot leave their own budget
+    $("members").replaceChildren(...members.map(m => {
+      const row = document.createElement("li");
+      const label = document.createElement("span");
+      label.textContent = m.display_name + (m.role === "owner" ? " (owner)" : "") + (m.user_id === user.id ? " (you)" : "");
+      row.append(label);
+      if (owner && m.role === "member") {
+        const drop = document.createElement("button");
+        drop.type = "button";
+        drop.className = "drop";
+        drop.dataset.label = "Remove";
+        drop.textContent = "Remove";
+        drop.addEventListener("click", async () => {
+          if (drop.textContent === "Remove") { drop.textContent = "Confirm"; return; }
+          drop.disabled = true;
+          $("sharedError").textContent = "";
+          try {
+            const r = await sb.from("space_members").delete().eq("space_id", space.id).eq("user_id", m.user_id).select();
+            if (r.error || !r.data || !r.data.length) throw new Error("failed");
+            await loadMembers();
+            showList();
+          } catch (problem) {
+            drop.disabled = false;
+            drop.textContent = "Remove";
+            say($("sharedError"), "Could not remove them. Check your connection and try again.", false);
+          }
+        });
+        row.append(drop);
+      }
+      return row;
+    }));
+  }
+
+  // Change your name in this budget
+  $("myName").addEventListener("change", async () => {
+    const value = $("myName").value.trim().slice(0, 60);
+    $("sharedError").textContent = "";
+    if (!value) { $("myName").value = names[user.id] || ""; return; }
+    try {
+      const r = await sb.from("space_members").update({ display_name: value }).eq("space_id", space.id).eq("user_id", user.id).select().single();
+      if (r.error) throw r.error;
+      await loadMembers();
+      $("myName").value = names[user.id] || value;
+      showList();
+    } catch (problem) {
+      $("myName").value = names[user.id] || "";
+      say($("sharedError"), "Could not save your name. Check your connection and try again.", false);
+    }
+  });
+
+  // Rename the budget (owner only)
+  $("spaceName").addEventListener("change", async () => {
+    if (space.owner_id !== user.id) return;
+    const value = $("spaceName").value.trim().slice(0, 60);
+    $("sharedError").textContent = "";
+    if (!value) { $("spaceName").value = space.name; return; }
+    try {
+      const r = await sb.from("spaces").update({ name: value }).eq("id", space.id).select().single();
+      if (r.error) throw r.error;
+      space = r.data;
+      spaces = spaces.map(x => x.id === space.id ? space : x);
+      applySpace();
+    } catch (problem) {
+      $("spaceName").value = space.name;
+      say($("sharedError"), "Could not rename it. Check your connection and try again.", false);
+    }
+  });
+
+  // Switch between budgets
+  $("spacePicker").addEventListener("change", async () => {
+    const chosen = spaces.find(x => x.id === $("spacePicker").value);
+    if (!chosen || chosen.id === space.id) return;
+    $("sharedError").textContent = "";
+    try {
+      // Fetch everything first, so a failure leaves the old budget untouched
+      const [newExpenses, newMembers] = await Promise.all([fetchExpenses(chosen.id), fetchMembers(chosen.id)]);
+      if (editing) stopEditing();
+      space = chosen;
+      expenses = newExpenses;
+      members = newMembers;
+      names = {};
+      members.forEach(m => { names[m.user_id] = m.display_name; });
+      applySpace();
+      showMembers();
+      checkImport();
+      showList();
+    } catch (problem) {
+      $("spacePicker").value = space.id;
+      say($("sharedError"), "Could not open that budget. Check your connection and try again.", false);
+    }
+  });
+
+  // Invite someone with a one-time link (owner only)
+  $("invite").addEventListener("click", async () => {
+    $("invite").disabled = true;
+    $("sharedError").textContent = "";
+    try {
+      const r = await sb.from("invitations").insert({ space_id: space.id }).select().single();
+      if (r.error) throw r.error;
+      $("inviteLink").value = backHere() + "?invite=" + r.data.token;
+      $("shareInvite").hidden = !navigator.share;
+      $("inviteBox").hidden = false;
+    } catch (problem) {
+      say($("sharedError"), "Could not create the link. Check your connection and try again.", false);
+    }
+    $("invite").disabled = false;
+  });
+  $("copyInvite").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText($("inviteLink").value);
+      say($("sharedError"), "Link copied.", true);
+    } catch (problem) {
+      $("inviteLink").select();
+      say($("sharedError"), "Press and hold the link to copy it.", true);
+    }
+  });
+  $("shareInvite").addEventListener("click", () => {
+    navigator.share({ title: "Join my budget", text: "Join my shared budget:", url: $("inviteLink").value }).catch(() => {});
+  });
+
+  // Leave a budget you were invited to
+  $("leave").addEventListener("click", async () => {
+    if ($("leave").textContent === "Leave this budget") { $("leave").textContent = "Tap again to leave"; return; }
+    $("leave").disabled = true;
+    $("sharedError").textContent = "";
+    try {
+      const r = await sb.from("space_members").delete().eq("space_id", space.id).eq("user_id", user.id).select();
+      if (r.error || !r.data || !r.data.length) throw new Error("failed");
+      await loadSpaces();
+      await loadExpenses();
+      await loadMembers();
+      showList();
+      say($("notice"), "You left the budget.", true);
+    } catch (problem) {
+      $("leave").textContent = "Leave this budget";
+      say($("sharedError"), "Could not leave. Check your connection and try again.", false);
+    }
+    $("leave").disabled = false;
+  });
+
+  // ---------- Joining with an invitation link ----------
+
+  const TOKEN = /^[0-9a-f]{32}$/;
+  function rememberInviteFromLink() {
+    try {
+      const token = new URLSearchParams(location.search).get("invite");
+      if (token === null) return;
+      if (TOKEN.test(token)) localStorage.setItem("pendingInvite", token);
+      history.replaceState(null, "", location.pathname + location.hash); // tidy the address bar
+    } catch (e) { /* ignore */ }
+  }
+  function pendingInvite() {
+    try {
+      const token = localStorage.getItem("pendingInvite");
+      return token && TOKEN.test(token) ? token : null;
+    } catch (e) { return null; }
+  }
+  function forgetInvite() {
+    try { localStorage.removeItem("pendingInvite"); } catch (e) { /* ignore */ }
+    $("joinBox").hidden = true;
+    $("inviteNote").hidden = true;
+  }
+  function showJoin() { $("joinBox").hidden = !pendingInvite(); }
+
+  $("joinSkip").addEventListener("click", forgetInvite);
+  $("joinButton").addEventListener("click", async () => {
+    const token = pendingInvite();
+    if (!token) { $("joinBox").hidden = true; return; }
+    $("joinButton").disabled = true;
+    try {
+      const r = await sb.rpc("join_space", { invite_token: token });
+      if (r.error) throw r.error;
+      forgetInvite();
+      await loadSpaces(r.data);
+      await loadExpenses();
+      await loadMembers();
+      checkImport();
+      showList();
+      say($("notice"), "You joined “" + space.name + "”.", true);
+    } catch (problem) {
+      if (problem && /invalid|expired/i.test(problem.message || "")) {
+        forgetInvite();
+        say($("notice"), "This invitation is invalid, already used or has expired. Ask for a new link.", false);
+      } else {
+        say($("notice"), "Could not join. Check your connection and try again.", false);
+      }
+    }
+    $("joinButton").disabled = false;
+  });
+
+  // ---------- Keeping up with changes from other members ----------
+
+  let lastRefresh = 0;
+  async function refresh() {
+    if (!user || !space || !started || editing || busy || document.hidden) return;
+    if (Date.now() - lastRefresh < 15000) return;
+    lastRefresh = Date.now();
+    try {
+      const id = space.id;
+      const [newExpenses, newMembers, r] = await Promise.all([fetchExpenses(id), fetchMembers(id), sb.from("spaces").select("*").eq("id", id).single()]);
+      if (!user || !space || space.id !== id || editing || busy) return;
+      expenses = newExpenses;
+      members = newMembers;
+      if (!r.error && r.data) {
+        space = r.data;
+        budget = Number(space.monthly_budget) || 0;
+        if (document.activeElement !== $("budget")) $("budget").value = budget || "";
+      }
+      showMembers();
+      showList();
+    } catch (problem) { /* offline: try again next time */ }
+  }
+  document.addEventListener("visibilitychange", refresh);
+  window.addEventListener("focus", refresh);
+
   // ---------- Logging in ----------
 
   function showLogin() {
     showView("authView");
+    $("inviteNote").hidden = !pendingInvite();
     $("authForm").hidden = false;
     $("resetForm").hidden = true;
   }
@@ -676,6 +966,7 @@
 
   // ---------- Start ----------
 
+  rememberInviteFromLink();
   if (!window.supabase) {
     showView("authView");
     $("authForm").hidden = true;
